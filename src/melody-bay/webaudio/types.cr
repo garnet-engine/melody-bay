@@ -71,6 +71,30 @@ module MelodyBay
         0.0_f32
       end
     end
+
+    # W3C WebAudio §1.27 band-limited waveform evaluation using Fourier-series
+    # `PeriodicWave` mipmap tables for `square`, `sawtooth`, `triangle`, and `custom`.
+    def sample_band_limited(phase : Float32, frequency : Float32, sample_rate : Float64) : Float32
+      wrapped = phase - phase.floor
+      case @kind
+      when .sine?
+        Math.sin(wrapped * TAU_F32)
+      when .square?
+        PeriodicWave.standard_square.sample_phase(wrapped, frequency, sample_rate)
+      when .sawtooth?
+        PeriodicWave.standard_sawtooth.sample_phase(wrapped, frequency, sample_rate)
+      when .triangle?
+        PeriodicWave.standard_triangle.sample_phase(wrapped, frequency, sample_rate)
+      when .custom?
+        if wave = @periodic_wave
+          wave.sample_phase(wrapped, frequency, sample_rate)
+        else
+          0.0_f32
+        end
+      else
+        0.0_f32
+      end
+    end
   end
 
   enum BiquadFilterType
@@ -123,6 +147,64 @@ module MelodyBay
     Suspended
     Running
     Closed
+    Interrupted
+  end
+
+  enum AudioContextLatencyCategory
+    Interactive
+    Balanced
+    Playback
+  end
+
+  enum AudioSinkType
+    Default
+    None
+  end
+
+  # Represents a target output device for `AudioContext#set_sink_id`:
+  # either a `Garnet::Audio::DeviceId`, `Garnet::Audio::DeviceInfo`, a device
+  # name string, or `AudioSinkType::Default` / `AudioSinkType::None` (silent).
+  alias AudioSinkId = AudioSinkType | Garnet::Audio::DeviceId | Garnet::Audio::DeviceInfo | String
+
+  struct AudioContextOptions
+    getter sample_rate : Int32?
+    getter latency_hint : AudioContextLatencyCategory | Float64
+    getter sink_id : AudioSinkId
+    getter channels : Int32
+
+    def initialize(
+      @sample_rate : Int32? = nil,
+      @latency_hint : AudioContextLatencyCategory | Float64 = AudioContextLatencyCategory::Interactive,
+      @sink_id : AudioSinkId = AudioSinkType::Default,
+      @channels : Int32 = 2,
+    )
+    end
+  end
+
+  struct AudioRenderCapacityEvent
+    getter timestamp : Float64
+    getter average_load : Float64
+    getter peak_load : Float64
+    getter underrun_ratio : Float64
+
+    def initialize(
+      @timestamp : Float64,
+      @average_load : Float64,
+      @peak_load : Float64,
+      @underrun_ratio : Float64,
+    )
+    end
+  end
+
+  # Crystal equivalent of `AudioWorkletGlobalScope` timing properties passed into
+  # `AudioWorkletProcessor#process`.
+  struct WorkletScope
+    getter current_frame : Int64
+    getter current_time : Float64
+    getter sample_rate : Int32
+
+    def initialize(@current_frame : Int64, @current_time : Float64, @sample_rate : Int32)
+    end
   end
 
   alias OfflineAudioContextState = ContextState

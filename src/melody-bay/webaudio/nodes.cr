@@ -21,12 +21,27 @@ module MelodyBay
       @channel_config.channel_count
     end
 
+    def channel_count=(count : Int32) : Int32
+      set_channel_config(count, @channel_config.channel_count_mode, @channel_config.channel_interpretation)
+      count
+    end
+
     def channel_count_mode : ChannelCountMode
       @channel_config.channel_count_mode
     end
 
+    def channel_count_mode=(mode : ChannelCountMode) : ChannelCountMode
+      set_channel_config(@channel_config.channel_count, mode, @channel_config.channel_interpretation)
+      mode
+    end
+
     def channel_interpretation : ChannelInterpretation
       @channel_config.channel_interpretation
+    end
+
+    def channel_interpretation=(interpretation : ChannelInterpretation) : ChannelInterpretation
+      set_channel_config(@channel_config.channel_count, @channel_config.channel_count_mode, interpretation)
+      interpretation
     end
 
     def set_channel_config(
@@ -73,17 +88,40 @@ module MelodyBay
       @context.connect(self, destination, output: output)
     end
 
-    def disconnect(destination : AudioNode, output : Int32 = 0, input : Int32 = 0) : Nil
-      @context.disconnect(self, destination, output: output, input: input)
-    end
-
-    def disconnect(destination : AudioParam, output : Int32 = 0) : Nil
-      @context.disconnect(self, destination, output: output)
-    end
-
+    # Disconnects all outgoing audio and param connections from this node.
     def disconnect : Nil
       @context.disconnect_outputs(self)
       @context.disconnect_param_outputs(self)
+    end
+
+    # Disconnects all outgoing connections from the given output index.
+    def disconnect(output : Int32) : Nil
+      @context.disconnect_output_index(self, output)
+    end
+
+    # Disconnects all connections from this node to `destination`.
+    def disconnect(destination : AudioNode) : Nil
+      @context.disconnect_all_to(self, destination)
+    end
+
+    # Disconnects connections from `output` on this node to any input on `destination`.
+    def disconnect(destination : AudioNode, output : Int32) : Nil
+      @context.disconnect_output_to(self, destination, output)
+    end
+
+    # Disconnects a specific `(output, input)` connection to `destination`.
+    def disconnect(destination : AudioNode, output : Int32, input : Int32) : Nil
+      @context.disconnect(self, destination, output: output, input: input)
+    end
+
+    # Disconnects all connections from this node to `destination` AudioParam.
+    def disconnect(destination : AudioParam) : Nil
+      @context.disconnect_all_to_param(self, destination)
+    end
+
+    # Disconnects a specific `output` connection to `destination` AudioParam.
+    def disconnect(destination : AudioParam, output : Int32) : Nil
+      @context.disconnect(self, destination, output: output)
     end
 
     protected def validate_channel_config!(
@@ -104,17 +142,21 @@ module MelodyBay
 
   # Terminal output node of an `AudioContext`.
   class AudioDestinationNode < AudioNode
-    def initialize(node_id : Int32, context : AudioContext, channels : Int32 = 2)
-      ch = Math.max(channels, 1)
+    getter max_channel_count : Int32
+
+    def initialize(
+      node_id : Int32,
+      context : AudioContext,
+      channels : Int32 = 2,
+      max_channel_count : Int32? = nil,
+    )
+      ch = channels.clamp(1, 32)
+      @max_channel_count = (max_channel_count || Math.max(ch, 2)).clamp(ch, 32)
       super(
         node_id,
         context,
         ChannelConfig.new(ch, ChannelCountMode::Explicit, ChannelInterpretation::Speakers)
       )
-    end
-
-    def max_channel_count : Int32
-      @channel_config.channel_count
     end
 
     def number_of_inputs : Int32
@@ -126,7 +168,7 @@ module MelodyBay
     end
 
     def clone_for_context(ctx : AudioContext) : AudioNode
-      node = AudioDestinationNode.new(@node_id, ctx, @channel_config.channel_count)
+      node = AudioDestinationNode.new(@node_id, ctx, @channel_config.channel_count, @max_channel_count)
       node.label = @label
       node
     end
@@ -136,11 +178,57 @@ module MelodyBay
       channel_count_mode : ChannelCountMode,
       channel_interpretation : ChannelInterpretation,
     ) : Nil
-      if channel_count != @channel_config.channel_count ||
-         !channel_count_mode.explicit? ||
-         !channel_interpretation.speakers?
+      if !(1..@max_channel_count).includes?(channel_count) ||
+         !channel_count_mode.explicit?
         raise GraphError.new(GraphError::Kind::InvalidChannelCount)
       end
+      _ = channel_interpretation
+    end
+  end
+
+  # Shared base class for scheduled source nodes (`OscillatorNode`,
+  # `AudioBufferSourceNode`, `ConstantSourceNode`, `SoundDataSourceNode`)
+  # matching W3C WebAudio `AudioScheduledSourceNode`.
+  abstract class AudioScheduledSourceNode < AudioNode
+    getter start_time : Float64 = 0.0
+    getter stop_time : Float64? = nil
+    getter? start_scheduled : Bool = false
+    getter? stop_scheduled : Bool = false
+    getter? ended : Bool = false
+    @on_ended : (-> Nil)? = nil
+
+    def on_ended(&block : -> Nil) : self
+      @on_ended = block
+      self
+    end
+
+    def ended=(value : Bool) : Bool
+      was_ended = @ended
+      @ended = value
+      if value && !was_ended
+        @on_ended.try(&.call)
+      end
+      value
+    end
+
+    def start(when_time : Float64 = 0.0) : self
+      validate_source_time!(when_time)
+      raise GraphError.new(GraphError::Kind::SourceAlreadyStarted) if @start_scheduled
+
+      @start_time = Math.max(when_time, 0.0)
+      @start_scheduled = true
+      @ended = false
+      self
+    end
+
+    def stop(when_time : Float64 = 0.0) : self
+      validate_source_time!(when_time)
+      raise GraphError.new(GraphError::Kind::SourceNotStarted) unless @start_scheduled
+      return self if @ended
+
+      @stop_time = Math.max(when_time, 0.0)
+      @stop_scheduled = true
+      self
     end
   end
 
@@ -159,20 +247,29 @@ module MelodyBay
     getter velocity_y : AudioParam
     getter velocity_z : AudioParam
 
-    def initialize
+    def initialize(context : AudioContext? = nil)
       nid = ParamId::LISTENER_NODE_ID
-      @position_x = AudioParam.new(0.0_f32, owner_node_id: nid, param_key: "positionX")
-      @position_y = AudioParam.new(0.0_f32, owner_node_id: nid, param_key: "positionY")
-      @position_z = AudioParam.new(0.0_f32, owner_node_id: nid, param_key: "positionZ")
-      @forward_x = AudioParam.new(0.0_f32, owner_node_id: nid, param_key: "forwardX")
-      @forward_y = AudioParam.new(0.0_f32, owner_node_id: nid, param_key: "forwardY")
-      @forward_z = AudioParam.new(-1.0_f32, owner_node_id: nid, param_key: "forwardZ")
-      @up_x = AudioParam.new(0.0_f32, owner_node_id: nid, param_key: "upX")
-      @up_y = AudioParam.new(1.0_f32, owner_node_id: nid, param_key: "upY")
-      @up_z = AudioParam.new(0.0_f32, owner_node_id: nid, param_key: "upZ")
-      @velocity_x = AudioParam.new(0.0_f32, owner_node_id: nid, param_key: "velocityX")
-      @velocity_y = AudioParam.new(0.0_f32, owner_node_id: nid, param_key: "velocityY")
-      @velocity_z = AudioParam.new(0.0_f32, owner_node_id: nid, param_key: "velocityZ")
+      @position_x = AudioParam.new(0.0_f32, owner_node_id: nid, param_key: "positionX", context: context)
+      @position_y = AudioParam.new(0.0_f32, owner_node_id: nid, param_key: "positionY", context: context)
+      @position_z = AudioParam.new(0.0_f32, owner_node_id: nid, param_key: "positionZ", context: context)
+      @forward_x = AudioParam.new(0.0_f32, owner_node_id: nid, param_key: "forwardX", context: context)
+      @forward_y = AudioParam.new(0.0_f32, owner_node_id: nid, param_key: "forwardY", context: context)
+      @forward_z = AudioParam.new(-1.0_f32, owner_node_id: nid, param_key: "forwardZ", context: context)
+      @up_x = AudioParam.new(0.0_f32, owner_node_id: nid, param_key: "upX", context: context)
+      @up_y = AudioParam.new(1.0_f32, owner_node_id: nid, param_key: "upY", context: context)
+      @up_z = AudioParam.new(0.0_f32, owner_node_id: nid, param_key: "upZ", context: context)
+      @velocity_x = AudioParam.new(0.0_f32, owner_node_id: nid, param_key: "velocityX", context: context)
+      @velocity_y = AudioParam.new(0.0_f32, owner_node_id: nid, param_key: "velocityY", context: context)
+      @velocity_z = AudioParam.new(0.0_f32, owner_node_id: nid, param_key: "velocityZ", context: context)
+    end
+
+    protected def bind_context(context : AudioContext?) : Nil
+      [
+        @position_x, @position_y, @position_z,
+        @forward_x, @forward_y, @forward_z,
+        @up_x, @up_y, @up_z,
+        @velocity_x, @velocity_y, @velocity_z,
+      ].each(&.bind_context(context))
     end
 
     def set_position(x : Float32, y : Float32, z : Float32) : self
@@ -260,25 +357,29 @@ module MelodyBay
   end
 
   # Periodic waveform generator node.
-  class OscillatorNode < AudioNode
+  class OscillatorNode < AudioScheduledSourceNode
     property waveform : Waveform
     getter frequency : AudioParam
     getter detune : AudioParam
-    getter start_time : Float64 = 0.0
-    getter stop_time : Float64? = nil
-    getter? start_scheduled : Bool = false
-    getter? stop_scheduled : Bool = false
-    property? ended : Bool = false
 
     def initialize(node_id : Int32, context : AudioContext, @waveform : Waveform = Waveform::Sine)
       super(node_id, context)
-      @frequency = AudioParam.new(440.0_f32, owner_node_id: node_id, param_key: "frequency")
+      nyquist = Math.max(context.sample_rate.to_f32 * 0.5_f32, 1.0_f32)
+      @frequency = AudioParam.new(
+        440.0_f32,
+        min_value: -nyquist,
+        max_value: nyquist,
+        owner_node_id: node_id,
+        param_key: "frequency",
+        context: context
+      )
       @detune = AudioParam.new(
         0.0_f32,
         min_value: -DETUNE_NOMINAL_LIMIT,
         max_value: DETUNE_NOMINAL_LIMIT,
         owner_node_id: node_id,
-        param_key: "detune"
+        param_key: "detune",
+        context: context
       )
     end
 
@@ -302,26 +403,6 @@ module MelodyBay
       self
     end
 
-    def start(when_time : Float64 = 0.0) : self
-      validate_source_time!(when_time)
-      raise GraphError.new(GraphError::Kind::SourceAlreadyStarted) if @start_scheduled
-
-      @start_time = Math.max(when_time, 0.0)
-      @start_scheduled = true
-      @ended = false
-      self
-    end
-
-    def stop(when_time : Float64 = 0.0) : self
-      validate_source_time!(when_time)
-      raise GraphError.new(GraphError::Kind::SourceNotStarted) unless @start_scheduled
-      return self if @ended
-
-      @stop_time = Math.max(when_time, 0.0)
-      @stop_scheduled = true
-      self
-    end
-
     def param(name : String) : AudioParam?
       case name
       when "frequency" then @frequency
@@ -339,7 +420,9 @@ module MelodyBay
 
     protected def copy_schedule_from(other : OscillatorNode) : Nil
       @frequency = other.frequency.clone_for_node(@node_id)
+      @frequency.bind_context(@context)
       @detune = other.detune.clone_for_node(@node_id)
+      @detune.bind_context(@context)
       @start_time = other.start_time
       @stop_time = other.stop_time
       @start_scheduled = other.start_scheduled?
@@ -349,17 +432,12 @@ module MelodyBay
   end
 
   # Constant DC offset source node.
-  class ConstantSourceNode < AudioNode
+  class ConstantSourceNode < AudioScheduledSourceNode
     getter offset : AudioParam
-    getter start_time : Float64 = 0.0
-    getter stop_time : Float64? = nil
-    getter? start_scheduled : Bool = false
-    getter? stop_scheduled : Bool = false
-    property? ended : Bool = false
 
     def initialize(node_id : Int32, context : AudioContext, initial_offset : Float32 = 1.0_f32)
       super(node_id, context)
-      @offset = AudioParam.new(initial_offset, owner_node_id: node_id, param_key: "offset")
+      @offset = AudioParam.new(initial_offset, owner_node_id: node_id, param_key: "offset", context: context)
     end
 
     def number_of_inputs : Int32
@@ -368,26 +446,6 @@ module MelodyBay
 
     def number_of_outputs : Int32
       1
-    end
-
-    def start(when_time : Float64 = 0.0) : self
-      validate_source_time!(when_time)
-      raise GraphError.new(GraphError::Kind::SourceAlreadyStarted) if @start_scheduled
-
-      @start_time = Math.max(when_time, 0.0)
-      @start_scheduled = true
-      @ended = false
-      self
-    end
-
-    def stop(when_time : Float64 = 0.0) : self
-      validate_source_time!(when_time)
-      raise GraphError.new(GraphError::Kind::SourceNotStarted) unless @start_scheduled
-      return self if @ended
-
-      @stop_time = Math.max(when_time, 0.0)
-      @stop_scheduled = true
-      self
     end
 
     def param(name : String) : AudioParam?
@@ -404,6 +462,7 @@ module MelodyBay
 
     protected def copy_schedule_from(other : ConstantSourceNode) : Nil
       @offset = other.offset.clone_for_node(@node_id)
+      @offset.bind_context(@context)
       @start_time = other.start_time
       @stop_time = other.stop_time
       @start_scheduled = other.start_scheduled?
@@ -413,7 +472,7 @@ module MelodyBay
   end
 
   # In-memory PCM buffer playback source node.
-  class AudioBufferSourceNode < AudioNode
+  class AudioBufferSourceNode < AudioScheduledSourceNode
     getter buffer : AudioBuffer? = nil
     getter acquired_buffer : AudioBuffer? = nil
     getter playback_rate : AudioParam
@@ -421,14 +480,9 @@ module MelodyBay
     property? loop : Bool = false
     getter loop_start : Float64 = 0.0
     getter loop_end : Float64 = 0.0
-    getter start_time : Float64 = 0.0
-    getter stop_time : Float64? = nil
     getter offset : Float64 = 0.0
     getter duration : Float64? = nil
-    getter? start_scheduled : Bool = false
-    getter? stop_scheduled : Bool = false
     getter? buffer_assigned : Bool = false
-    property? ended : Bool = false
 
     def initialize(node_id : Int32, context : AudioContext)
       super(node_id, context)
@@ -439,7 +493,8 @@ module MelodyBay
         automation_rate: AutomationRate::KRate,
         fixed_automation_rate: AutomationRate::KRate,
         owner_node_id: node_id,
-        param_key: "playbackRate"
+        param_key: "playbackRate",
+        context: context
       )
       @detune = AudioParam.new(
         0.0_f32,
@@ -448,7 +503,8 @@ module MelodyBay
         automation_rate: AutomationRate::KRate,
         fixed_automation_rate: AutomationRate::KRate,
         owner_node_id: node_id,
-        param_key: "detune"
+        param_key: "detune",
+        context: context
       )
     end
 
@@ -570,13 +626,8 @@ module MelodyBay
   end
 
   # Wraps a `Garnet::Audio::Sound` or raw PCM `AudioBuffer` as a WebAudio source node.
-  class SoundDataSourceNode < AudioNode
+  class SoundDataSourceNode < AudioScheduledSourceNode
     getter buffer : AudioBuffer
-    getter start_time : Float64 = 0.0
-    getter stop_time : Float64? = nil
-    getter? start_scheduled : Bool = false
-    getter? stop_scheduled : Bool = false
-    property? ended : Bool = false
 
     def initialize(node_id : Int32, context : AudioContext, @buffer : AudioBuffer)
       super(node_id, context)
@@ -588,26 +639,6 @@ module MelodyBay
 
     def number_of_outputs : Int32
       1
-    end
-
-    def start(when_time : Float64 = 0.0) : self
-      validate_source_time!(when_time)
-      raise GraphError.new(GraphError::Kind::SourceAlreadyStarted) if @start_scheduled
-
-      @start_time = Math.max(when_time, 0.0)
-      @start_scheduled = true
-      @ended = false
-      self
-    end
-
-    def stop(when_time : Float64 = 0.0) : self
-      validate_source_time!(when_time)
-      raise GraphError.new(GraphError::Kind::SourceNotStarted) unless @start_scheduled
-      return self if @ended
-
-      @stop_time = Math.max(when_time, 0.0)
-      @stop_scheduled = true
-      self
     end
 
     def clone_for_context(ctx : AudioContext) : AudioNode
@@ -666,7 +697,12 @@ module MelodyBay
   end
 
   # Abstract custom DSP processor operating on 128-sample WebAudio render quanta.
+  # Override either the 3-argument `process(inputs, outputs, parameters)` or the
+  # 4-argument `process(inputs, outputs, parameters, scope)` to inspect
+  # `WorkletScope` (`current_frame`, `current_time`, `sample_rate`).
   abstract class AudioWorkletProcessor
+    property port : WorkletPort = WorkletPort.new
+
     # Processes a single 128-sample render quantum.
     # Return `true` to continue processing subsequent quanta, or `false` to stop.
     abstract def process(
@@ -674,6 +710,18 @@ module MelodyBay
       outputs : Array(Array(Slice(Float32))),
       parameters : Hash(String, Slice(Float32)),
     ) : Bool
+
+    # Scope-aware render-quantum entry point. Defaults to calling the 3-argument
+    # `process` overload so existing subclasses remain compatible.
+    def process(
+      inputs : Array(Array(Slice(Float32))),
+      outputs : Array(Array(Slice(Float32))),
+      parameters : Hash(String, Slice(Float32)),
+      scope : WorkletScope,
+    ) : Bool
+      _ = scope
+      process(inputs, outputs, parameters)
+    end
   end
 
   # Custom render-quantum DSP node backed by an `AudioWorkletProcessor`.
@@ -684,7 +732,9 @@ module MelodyBay
     getter output_channel_count : Array(Int32)?
     getter parameters : Hash(String, AudioParam)
     getter processor_options : Hash(String, String)
+    getter port : WorkletPort
     property? active : Bool = true
+    @on_processor_error : (Exception -> Nil)? = nil
 
     def initialize(
       node_id : Int32,
@@ -698,6 +748,8 @@ module MelodyBay
       @output_count = options.number_of_outputs
       @output_channel_count = resolve_output_channel_count(options)
       @processor_options = options.processor_options.dup
+      @port, proc_port = WorkletPort.create_pair
+      @processor.port = proc_port
       @parameters = {} of String => AudioParam
       options.parameter_descriptors.each do |desc|
         initial = options.parameter_data.fetch(desc.name, desc.default_value)
@@ -708,9 +760,20 @@ module MelodyBay
           automation_rate: desc.automation_rate,
           fixed_automation_rate: desc.automation_rate,
           owner_node_id: node_id,
-          param_key: desc.name
+          param_key: desc.name,
+          context: context
         )
       end
+    end
+
+    def on_processor_error(&block : Exception -> Nil) : self
+      @on_processor_error = block
+      self
+    end
+
+    protected def handle_processor_error(ex : Exception) : Nil
+      @active = false
+      @on_processor_error.try(&.call(ex))
     end
 
     def number_of_inputs : Int32
@@ -806,7 +869,7 @@ module MelodyBay
 
     def initialize(node_id : Int32, context : AudioContext, initial_gain : Float32 = 1.0_f32)
       super(node_id, context)
-      @gain = AudioParam.new(initial_gain, owner_node_id: node_id, param_key: "gain")
+      @gain = AudioParam.new(initial_gain, owner_node_id: node_id, param_key: "gain", context: context)
     end
 
     def number_of_inputs : Int32
@@ -848,21 +911,31 @@ module MelodyBay
       @filter_type : BiquadFilterType = BiquadFilterType::Lowpass,
     )
       super(node_id, context)
-      @frequency = AudioParam.new(350.0_f32, owner_node_id: node_id, param_key: "frequency")
+      nyquist = Math.max(context.sample_rate.to_f32 * 0.5_f32, 1.0_f32)
+      @frequency = AudioParam.new(
+        350.0_f32,
+        min_value: 0.0_f32,
+        max_value: nyquist,
+        owner_node_id: node_id,
+        param_key: "frequency",
+        context: context
+      )
       @detune = AudioParam.new(
         0.0_f32,
         min_value: -DETUNE_NOMINAL_LIMIT,
         max_value: DETUNE_NOMINAL_LIMIT,
         owner_node_id: node_id,
-        param_key: "detune"
+        param_key: "detune",
+        context: context
       )
-      @q = AudioParam.new(1.0_f32, owner_node_id: node_id, param_key: "q")
+      @q = AudioParam.new(1.0_f32, owner_node_id: node_id, param_key: "q", context: context)
       @gain = AudioParam.new(
         0.0_f32,
-        min_value: -Float32::INFINITY,
-        max_value: BIQUAD_GAIN_MAX,
+        min_value: -40.0_f32,
+        max_value: 40.0_f32,
         owner_node_id: node_id,
-        param_key: "filter_gain"
+        param_key: "filter_gain",
+        context: context
       )
     end
 
@@ -1001,7 +1074,8 @@ module MelodyBay
         min_value: 0.0_f32,
         max_value: max_delay_time.to_f32,
         owner_node_id: node_id,
-        param_key: "delayTime"
+        param_key: "delayTime",
+        context: context
       )
     end
 
@@ -1050,27 +1124,27 @@ module MelodyBay
       @threshold = AudioParam.new(
         -24.0_f32, min_value: -100.0_f32, max_value: 0.0_f32,
         automation_rate: AutomationRate::KRate, fixed_automation_rate: AutomationRate::KRate,
-        owner_node_id: node_id, param_key: "threshold"
+        owner_node_id: node_id, param_key: "threshold", context: context
       )
       @knee = AudioParam.new(
         30.0_f32, min_value: 0.0_f32, max_value: 40.0_f32,
         automation_rate: AutomationRate::KRate, fixed_automation_rate: AutomationRate::KRate,
-        owner_node_id: node_id, param_key: "knee"
+        owner_node_id: node_id, param_key: "knee", context: context
       )
       @ratio = AudioParam.new(
         12.0_f32, min_value: 1.0_f32, max_value: 20.0_f32,
         automation_rate: AutomationRate::KRate, fixed_automation_rate: AutomationRate::KRate,
-        owner_node_id: node_id, param_key: "ratio"
+        owner_node_id: node_id, param_key: "ratio", context: context
       )
       @attack = AudioParam.new(
         0.003_f32, min_value: 0.0_f32, max_value: 1.0_f32,
         automation_rate: AutomationRate::KRate, fixed_automation_rate: AutomationRate::KRate,
-        owner_node_id: node_id, param_key: "attack"
+        owner_node_id: node_id, param_key: "attack", context: context
       )
       @release = AudioParam.new(
         0.25_f32, min_value: 0.0_f32, max_value: 1.0_f32,
         automation_rate: AutomationRate::KRate, fixed_automation_rate: AutomationRate::KRate,
-        owner_node_id: node_id, param_key: "release"
+        owner_node_id: node_id, param_key: "release", context: context
       )
     end
 
@@ -1143,7 +1217,7 @@ module MelodyBay
         @curve = nil
         return
       end
-      if values.empty? || values.any? { |sample| !sample.finite? }
+      if values.size < 2 || values.any? { |sample| !sample.finite? }
         raise GraphError.new(GraphError::Kind::InvalidWaveShaperCurve)
       end
       slice = Slice(Float32).new(values.size) { |i| values[i].to_f32 }
@@ -1247,7 +1321,8 @@ module MelodyBay
         min_value: -1.0_f32,
         max_value: 1.0_f32,
         owner_node_id: node_id,
-        param_key: "pan"
+        param_key: "pan",
+        context: context
       )
     end
 
@@ -1313,15 +1388,15 @@ module MelodyBay
         context,
         ChannelConfig.new(2, ChannelCountMode::ClampedMax, ChannelInterpretation::Speakers)
       )
-      @position_x = AudioParam.new(0.0_f32, owner_node_id: node_id, param_key: "positionX")
-      @position_y = AudioParam.new(0.0_f32, owner_node_id: node_id, param_key: "positionY")
-      @position_z = AudioParam.new(0.0_f32, owner_node_id: node_id, param_key: "positionZ")
-      @orientation_x = AudioParam.new(1.0_f32, owner_node_id: node_id, param_key: "orientationX")
-      @orientation_y = AudioParam.new(0.0_f32, owner_node_id: node_id, param_key: "orientationY")
-      @orientation_z = AudioParam.new(0.0_f32, owner_node_id: node_id, param_key: "orientationZ")
-      @velocity_x = AudioParam.new(0.0_f32, owner_node_id: node_id, param_key: "velocityX")
-      @velocity_y = AudioParam.new(0.0_f32, owner_node_id: node_id, param_key: "velocityY")
-      @velocity_z = AudioParam.new(0.0_f32, owner_node_id: node_id, param_key: "velocityZ")
+      @position_x = AudioParam.new(0.0_f32, owner_node_id: node_id, param_key: "positionX", context: context)
+      @position_y = AudioParam.new(0.0_f32, owner_node_id: node_id, param_key: "positionY", context: context)
+      @position_z = AudioParam.new(0.0_f32, owner_node_id: node_id, param_key: "positionZ", context: context)
+      @orientation_x = AudioParam.new(1.0_f32, owner_node_id: node_id, param_key: "orientationX", context: context)
+      @orientation_y = AudioParam.new(0.0_f32, owner_node_id: node_id, param_key: "orientationY", context: context)
+      @orientation_z = AudioParam.new(0.0_f32, owner_node_id: node_id, param_key: "orientationZ", context: context)
+      @velocity_x = AudioParam.new(0.0_f32, owner_node_id: node_id, param_key: "velocityX", context: context)
+      @velocity_y = AudioParam.new(0.0_f32, owner_node_id: node_id, param_key: "velocityY", context: context)
+      @velocity_z = AudioParam.new(0.0_f32, owner_node_id: node_id, param_key: "velocityZ", context: context)
     end
 
     def number_of_inputs : Int32
@@ -1354,10 +1429,13 @@ module MelodyBay
     end
 
     def panning_model=(model : PanningModel) : PanningModel
-      if model.hrtf?
-        raise GraphError.new(GraphError::Kind::UnsupportedPanningModel)
-      end
       @panning_model = model
+      # W3C WebAudio §1.28: HRTF panner params are restricted to k-rate
+      fixed = model.hrtf? ? AutomationRate::KRate : nil
+      [@position_x, @position_y, @position_z, @orientation_x, @orientation_y, @orientation_z].each do |param|
+        param.fixed_automation_rate = fixed
+      end
+      model
     end
 
     def ref_distance=(distance : Float32) : Float32

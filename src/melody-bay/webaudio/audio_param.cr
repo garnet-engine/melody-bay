@@ -59,6 +59,7 @@ module MelodyBay
     @current_value : Float32
     @fixed_automation_rate : AutomationRate?
     @events : Array(AudioParamEvent)
+    @context : AudioContext?
 
     def initialize(
       default_value : Float32,
@@ -69,6 +70,7 @@ module MelodyBay
       @owner_node_id : Int32 = -1,
       @param_key : String = "",
       @time_domain : TimeDomain = TimeDomain::Local,
+      @context : AudioContext? = nil,
     )
       @min_value = Math.min(min_value, max_value)
       @max_value = Math.max(min_value, max_value)
@@ -79,6 +81,16 @@ module MelodyBay
 
     def id : ParamId
       ParamId.new(@owner_node_id, @param_key)
+    end
+
+    protected def fixed_automation_rate=(rate : AutomationRate?) : AutomationRate?
+      @fixed_automation_rate = rate
+      @automation_rate = rate if rate
+      rate
+    end
+
+    protected def bind_context(ctx : AudioContext?) : Nil
+      @context = ctx
     end
 
     def automation_rate=(rate : AutomationRate) : AutomationRate
@@ -95,7 +107,7 @@ module MelodyBay
     end
 
     def value : Float32
-      value_at(0.0)
+      value_at(current_context_time)
     end
 
     def value=(val : Float32) : Float32
@@ -107,9 +119,14 @@ module MelodyBay
     def set_value(val : Float32) : self
       validate_value!(val)
       @current_value = clamp_value(val)
-      @events.reject! { |e| e.kind.set_value? && e.time <= Float64::EPSILON }
-      push_event(AudioParamEvent.new(AudioParamEvent::Kind::SetValue, 0.0, val))
+      now = current_context_time
+      @events.reject! { |e| e.kind.set_value? && (e.time - now).abs <= Float64::EPSILON }
+      push_event(AudioParamEvent.new(AudioParamEvent::Kind::SetValue, now, val))
       self
+    end
+
+    private def current_context_time : Float64
+      @context.try(&.current_time) || 0.0
     end
 
     def set_value_at_time(val : Float32, start_time : Float64) : self

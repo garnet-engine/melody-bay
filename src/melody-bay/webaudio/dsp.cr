@@ -120,19 +120,91 @@ module MelodyBay
         gain_db : Float32,
         sample_rate : Float64,
       ) : self
-        nyquist = Math.max(sample_rate.to_f32 * 0.5_f32, 1.0_f32)
-        freq = frequency.clamp(1.0_f32, nyquist * 0.999_f32)
-        q_clamped = Math.max(q, 0.0001_f32)
-        omega = TAU_F32 * freq / sample_rate.to_f32
+        nyquist = Math.max(sample_rate * 0.5, 1.0)
+        freq = frequency.to_f64
+        if edge = boundary_coefficients(kind, freq, nyquist, gain_db.to_f64)
+          return edge
+        end
+
+        omega = TAU * freq / Math.max(sample_rate, 1.0)
         sin_w = Math.sin(omega)
         cos_w = Math.cos(omega)
-        alpha = sin_w / (2.0_f32 * q_clamped)
-        amp = 10.0_f32 ** (gain_db / 40.0_f32)
-        two_sqrt_a_alpha = 2.0_f32 * Math.sqrt(amp) * alpha
+        amp = 10.0 ** (gain_db.to_f64 / 40.0)
+        alpha = compute_alpha(kind, sin_w, q.to_f64)
+        two_sqrt_a_alpha = compute_shelf_term(kind, sin_w, amp, alpha)
 
         b0, b1, b2, a0, a1, a2 = raw_coefficients(kind, cos_w, alpha, amp, two_sqrt_a_alpha)
-        norm = Math.max(a0, Float32::EPSILON)
-        new(b0 / norm, b1 / norm, b2 / norm, a1 / norm, a2 / norm)
+        norm = a0.abs > Float64::EPSILON ? a0 : 1.0
+        new((b0 / norm).to_f32, (b1 / norm).to_f32, (b2 / norm).to_f32, (a1 / norm).to_f32, (a2 / norm).to_f32)
+      end
+
+      private def self.boundary_coefficients(
+        kind : BiquadFilterType,
+        freq : Float64,
+        nyquist : Float64,
+        gain_db : Float64,
+      ) : self?
+        if freq <= 0.0
+          return low_boundary_coefficients(kind, gain_db)
+        elsif freq >= nyquist
+          return high_boundary_coefficients(kind, gain_db)
+        end
+        nil
+      end
+
+      private def self.low_boundary_coefficients(kind : BiquadFilterType, gain_db : Float64) : self
+        case kind
+        when .lowpass?, .bandpass?
+          new(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32)
+        when .highshelf?
+          g = (10.0 ** (gain_db / 20.0)).to_f32
+          new(g, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32)
+        when .allpass?
+          new(-1.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32)
+        else
+          new(1.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32)
+        end
+      end
+
+      private def self.high_boundary_coefficients(kind : BiquadFilterType, gain_db : Float64) : self
+        case kind
+        when .highpass?, .bandpass?
+          new(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32)
+        when .lowshelf?
+          g = (10.0 ** (gain_db / 20.0)).to_f32
+          new(g, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32)
+        else
+          new(1.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32)
+        end
+      end
+
+      private def self.compute_alpha(kind : BiquadFilterType, sin_w : Float64, q : Float64) : Float64
+        case kind
+        when .lowpass?, .highpass?
+          # W3C WebAudio §1.16.4: Q is in dB for lowpass/highpass (g = 10^(Q/20))
+          q_db = q.clamp(-120.0, 120.0)
+          q_linear = 10.0 ** (q_db / 20.0)
+          sin_w / (2.0 * q_linear)
+        when .lowshelf?, .highshelf?
+          # W3C WebAudio §1.16.4: fixed shelf slope S = 1 -> alpha_S = sin(w0) / sqrt(2)
+          sin_w / Math.sqrt(2.0)
+        else
+          q_clamped = Math.max(q, 0.0001)
+          sin_w / (2.0 * q_clamped)
+        end
+      end
+
+      private def self.compute_shelf_term(
+        kind : BiquadFilterType,
+        sin_w : Float64,
+        amp : Float64,
+        alpha : Float64,
+      ) : Float64
+        if kind.lowshelf? || kind.highshelf?
+          Math.sqrt(2.0 * amp) * sin_w
+        else
+          2.0 * Math.sqrt(amp) * alpha
+        end
       end
 
       def frequency_response(frequency_hz : Float32, sample_rate : Float32) : Tuple(Float32, Float32)
@@ -157,44 +229,44 @@ module MelodyBay
 
       private def self.raw_coefficients(
         kind : BiquadFilterType,
-        cos_w : Float32,
-        alpha : Float32,
-        amp : Float32,
-        two_sqrt_a_alpha : Float32,
-      ) : Tuple(Float32, Float32, Float32, Float32, Float32, Float32)
+        cos_w : Float64,
+        alpha : Float64,
+        amp : Float64,
+        two_sqrt_a_alpha : Float64,
+      ) : Tuple(Float64, Float64, Float64, Float64, Float64, Float64)
         case kind
         when .lowpass?
-          {(1.0_f32 - cos_w) * 0.5_f32, 1.0_f32 - cos_w, (1.0_f32 - cos_w) * 0.5_f32,
-           1.0_f32 + alpha, -2.0_f32 * cos_w, 1.0_f32 - alpha}
+          {(1.0 - cos_w) * 0.5, 1.0 - cos_w, (1.0 - cos_w) * 0.5,
+           1.0 + alpha, -2.0 * cos_w, 1.0 - alpha}
         when .highpass?
-          {(1.0_f32 + cos_w) * 0.5_f32, -(1.0_f32 + cos_w), (1.0_f32 + cos_w) * 0.5_f32,
-           1.0_f32 + alpha, -2.0_f32 * cos_w, 1.0_f32 - alpha}
+          {(1.0 + cos_w) * 0.5, -(1.0 + cos_w), (1.0 + cos_w) * 0.5,
+           1.0 + alpha, -2.0 * cos_w, 1.0 - alpha}
         when .bandpass?
-          {alpha, 0.0_f32, -alpha, 1.0_f32 + alpha, -2.0_f32 * cos_w, 1.0_f32 - alpha}
+          {alpha, 0.0, -alpha, 1.0 + alpha, -2.0 * cos_w, 1.0 - alpha}
         when .lowshelf?
-          {amp * ((amp + 1.0_f32) - (amp - 1.0_f32) * cos_w + two_sqrt_a_alpha),
-           2.0_f32 * amp * ((amp - 1.0_f32) - (amp + 1.0_f32) * cos_w),
-           amp * ((amp + 1.0_f32) - (amp - 1.0_f32) * cos_w - two_sqrt_a_alpha),
-           (amp + 1.0_f32) + (amp - 1.0_f32) * cos_w + two_sqrt_a_alpha,
-           -2.0_f32 * ((amp - 1.0_f32) + (amp + 1.0_f32) * cos_w),
-           (amp + 1.0_f32) + (amp - 1.0_f32) * cos_w - two_sqrt_a_alpha}
+          {amp * ((amp + 1.0) - (amp - 1.0) * cos_w + two_sqrt_a_alpha),
+           2.0 * amp * ((amp - 1.0) - (amp + 1.0) * cos_w),
+           amp * ((amp + 1.0) - (amp - 1.0) * cos_w - two_sqrt_a_alpha),
+           (amp + 1.0) + (amp - 1.0) * cos_w + two_sqrt_a_alpha,
+           -2.0 * ((amp - 1.0) + (amp + 1.0) * cos_w),
+           (amp + 1.0) + (amp - 1.0) * cos_w - two_sqrt_a_alpha}
         when .highshelf?
-          {amp * ((amp + 1.0_f32) + (amp - 1.0_f32) * cos_w + two_sqrt_a_alpha),
-           -2.0_f32 * amp * ((amp - 1.0_f32) + (amp + 1.0_f32) * cos_w),
-           amp * ((amp + 1.0_f32) + (amp - 1.0_f32) * cos_w - two_sqrt_a_alpha),
-           (amp + 1.0_f32) - (amp - 1.0_f32) * cos_w + two_sqrt_a_alpha,
-           2.0_f32 * ((amp - 1.0_f32) - (amp + 1.0_f32) * cos_w),
-           (amp + 1.0_f32) - (amp - 1.0_f32) * cos_w - two_sqrt_a_alpha}
+          {amp * ((amp + 1.0) + (amp - 1.0) * cos_w + two_sqrt_a_alpha),
+           -2.0 * amp * ((amp - 1.0) + (amp + 1.0) * cos_w),
+           amp * ((amp + 1.0) + (amp - 1.0) * cos_w - two_sqrt_a_alpha),
+           (amp + 1.0) - (amp - 1.0) * cos_w + two_sqrt_a_alpha,
+           2.0 * ((amp - 1.0) - (amp + 1.0) * cos_w),
+           (amp + 1.0) - (amp - 1.0) * cos_w - two_sqrt_a_alpha}
         when .peaking?
-          {1.0_f32 + alpha * amp, -2.0_f32 * cos_w, 1.0_f32 - alpha * amp,
-           1.0_f32 + alpha / amp, -2.0_f32 * cos_w, 1.0_f32 - alpha / amp}
+          {1.0 + alpha * amp, -2.0 * cos_w, 1.0 - alpha * amp,
+           1.0 + alpha / amp, -2.0 * cos_w, 1.0 - alpha / amp}
         when .notch?
-          {1.0_f32, -2.0_f32 * cos_w, 1.0_f32, 1.0_f32 + alpha, -2.0_f32 * cos_w, 1.0_f32 - alpha}
+          {1.0, -2.0 * cos_w, 1.0, 1.0 + alpha, -2.0 * cos_w, 1.0 - alpha}
         when .allpass?
-          {1.0_f32 - alpha, -2.0_f32 * cos_w, 1.0_f32 + alpha,
-           1.0_f32 + alpha, -2.0_f32 * cos_w, 1.0_f32 - alpha}
+          {1.0 - alpha, -2.0 * cos_w, 1.0 + alpha,
+           1.0 + alpha, -2.0 * cos_w, 1.0 - alpha}
         else
-          {1.0_f32, 0.0_f32, 0.0_f32, 1.0_f32, 0.0_f32, 0.0_f32}
+          {1.0, 0.0, 0.0, 1.0, 0.0, 0.0}
         end
       end
     end
@@ -441,7 +513,7 @@ module MelodyBay
       end
     end
 
-    # WaveShaper curve lookup with optional 2x / 4x oversampling.
+    # WaveShaper curve lookup with symmetric FIR 2x / 4x anti-aliasing oversampling.
     def shape_sample(input : Float32, curve : Slice(Float32)) : Float32
       return input if curve.empty?
       return curve[0] if curve.size == 1
@@ -455,16 +527,82 @@ module MelodyBay
       curve[left] + (curve[right] - curve[left]) * amount
     end
 
-    def oversampled_shape_sample(start_s : Float32, end_s : Float32, curve : Slice(Float32), factor : Int32) : Float32
-      alpha = 1.0_f32 / factor.to_f32
-      filtered = shape_sample(start_s, curve)
-      factor.times do |step|
-        amount = (step + 1).to_f32 / factor.to_f32
-        sample = start_s + (end_s - start_s) * amount
-        shaped = shape_sample(sample, curve)
-        filtered += (shaped - filtered) * alpha
+    # Symmetric windowed-sinc FIR lowpass filter for WaveShaper oversampling.
+    # Normalized to unit DC gain so linear curves pass unchanged and nonlinear
+    # curves attenuate aliased harmonics above Nyquist.
+    class WaveShaperState
+      private DECIMATE_2X = StaticArray[0.03125_f32, 0.15625_f32, 0.3125_f32, 0.3125_f32, 0.15625_f32, 0.03125_f32]
+      private DECIMATE_4X = StaticArray[
+        0.015625_f32, 0.046875_f32, 0.09375_f32, 0.15625_f32,
+        0.1875_f32, 0.1875_f32, 0.15625_f32, 0.09375_f32,
+        0.046875_f32, 0.015625_f32,
+      ]
+
+      @prev_input : Array(Float32) = [] of Float32
+      @fir_hist : Array(Array(Float32)) = [] of Array(Float32)
+
+      def process(input : AudioBus, curve : Slice(Float32), oversample : OversampleType) : AudioBus
+        ch_count = Math.max(input.channel_count, 1)
+        ensure_channels(ch_count)
+
+        arr = Array(Float32).new(ch_count) do |channel_idx|
+          x = input.channel_or_zero(channel_idx)
+          out = case oversample
+                when .x2? then process_oversampled(channel_idx, x, curve, 2, DECIMATE_2X.to_slice)
+                when .x4? then process_oversampled(channel_idx, x, curve, 4, DECIMATE_4X.to_slice)
+                else           DSP.shape_sample(x, curve)
+                end
+          @prev_input[channel_idx] = x
+          out
+        end
+        AudioBus.from_channels(arr)
       end
-      filtered
+
+      def record_bypass(input : AudioBus) : Nil
+        ch_count = Math.max(input.channel_count, 1)
+        ensure_channels(ch_count)
+        ch_count.times { |channel_idx| @prev_input[channel_idx] = input.channel_or_zero(channel_idx) }
+      end
+
+      private def ensure_channels(channels : Int32) : Nil
+        while @prev_input.size < channels
+          @prev_input << 0.0_f32
+          @fir_hist << Array(Float32).new(DECIMATE_4X.size, 0.0_f32)
+        end
+      end
+
+      private def process_oversampled(
+        ch : Int32,
+        x1 : Float32,
+        curve : Slice(Float32),
+        factor : Int32,
+        taps : Slice(Float32),
+      ) : Float32
+        x0 = @prev_input[ch]
+        hist = @fir_hist[ch]
+        factor.times do |step|
+          frac = (step + 1).to_f32 / factor.to_f32
+          up = x0 + (x1 - x0) * frac
+          shaped = DSP.shape_sample(up, curve)
+          shift_push(hist, shaped)
+        end
+        convolve_taps(hist, taps)
+      end
+
+      private def shift_push(hist : Array(Float32), value : Float32) : Nil
+        i = hist.size - 1
+        while i > 0
+          hist[i] = hist[i - 1]
+          i -= 1
+        end
+        hist[0] = value
+      end
+
+      private def convolve_taps(hist : Array(Float32), taps : Slice(Float32)) : Float32
+        acc = 0.0_f32
+        taps.size.times { |i| acc += hist[i] * taps[i] }
+        acc
+      end
     end
 
     def process_waveshaper(
@@ -473,20 +611,9 @@ module MelodyBay
       oversample : OversampleType,
       previous : AudioBus?,
     ) : AudioBus
-      factor = case oversample
-               when .none? then 1
-               when .x2?   then 2
-               when .x4?   then 4
-               else             1
-               end
-      prev = previous || input
-      ch_count = Math.max(input.channel_count, prev.channel_count)
-      arr = Array(Float32).new(ch_count) do |channel_idx|
-        s0 = prev.channel_or_zero(channel_idx)
-        s1 = input.channel_or_zero(channel_idx)
-        factor == 1 ? shape_sample(s1, curve) : oversampled_shape_sample(s0, s1, curve, factor)
-      end
-      AudioBus.from_channels(arr)
+      _ = previous
+      state = WaveShaperState.new
+      state.process(input, curve, oversample)
     end
 
     # Fractional delay line helpers.
@@ -528,7 +655,175 @@ module MelodyBay
       delayed
     end
 
-    # Direct time-domain convolution supporting 1, 2, and 4-channel (true stereo) IRs.
+    # Uniformly partitioned FFT overlap-add convolver supporting 1, 2, and
+    # 4-channel (W3C §1.19.1 true stereo) impulse responses.
+    class PartitionedConvolver
+      BLOCK_SIZE = RENDER_QUANTUM_SIZE
+      FFT_SIZE   = BLOCK_SIZE * 2
+
+      @buffer_id : UInt64 = 0_u64
+      @normalize : Bool = true
+      @ir_channels : Int32 = 0
+      @num_partitions : Int32 = 0
+      # [ir_channel][partition_idx] => {re, im} of size FFT_SIZE
+      @ir_spectra : Array(Array(Tuple(Slice(Float64), Slice(Float64)))) = [] of Array(Tuple(Slice(Float64), Slice(Float64)))
+      # Frequency delay line per input channel: [in_ch][slot] => {re, im}
+      @fdl : Array(Array(Tuple(Slice(Float64), Slice(Float64)))) = [] of Array(Tuple(Slice(Float64), Slice(Float64)))
+      @fdl_cursor : Int32 = 0
+      @overlap : Array(Slice(Float32)) = [] of Slice(Float32)
+
+      def process_block(
+        inputs : Array(AudioBus),
+        buffer : AudioBuffer,
+        normalize : Bool,
+      ) : Array(AudioBus)
+        return inputs if buffer.length == 0 || inputs.empty?
+
+        in_ch = Math.max(inputs[0].channel_count, 1)
+        ensure_prepared(buffer, normalize, in_ch)
+
+        out_ch = output_channel_count(in_ch, @ir_channels)
+        ensure_overlap(out_ch)
+
+        frames = inputs.size
+        in_spectra = compute_input_spectra(inputs, in_ch)
+        push_fdl(in_spectra)
+
+        out_channels = Array(Slice(Float32)).new(out_ch) do |channel_idx|
+          convolve_output_channel(channel_idx, in_ch, frames)
+        end
+
+        Array(AudioBus).new(frames) do |frame|
+          if out_ch == 1
+            AudioBus.mono(out_channels[0][frame])
+          elsif out_ch == 2
+            AudioBus.stereo(out_channels[0][frame], out_channels[1][frame])
+          else
+            AudioBus.from_channels(Array(Float32).new(out_ch) { |channel_idx| out_channels[channel_idx][frame] })
+          end
+        end
+      end
+
+      private def output_channel_count(in_ch : Int32, ir_ch : Int32) : Int32
+        if ir_ch == 4
+          2
+        elsif in_ch == 1 && ir_ch == 1
+          1
+        else
+          Math.max(in_ch, 2)
+        end
+      end
+
+      private def ensure_prepared(buffer : AudioBuffer, normalize : Bool, in_ch : Int32) : Nil
+        if @buffer_id == buffer.object_id && @normalize == normalize && @fdl.size == in_ch
+          return
+        end
+
+        @buffer_id = buffer.object_id
+        @normalize = normalize
+        @ir_channels = buffer.number_of_channels
+        @num_partitions = Math.max((buffer.length + BLOCK_SIZE - 1) // BLOCK_SIZE, 1)
+        gain = normalize ? buffer.convolver_normalization_scale.to_f64 : 1.0
+
+        @ir_spectra = Array(Array(Tuple(Slice(Float64), Slice(Float64)))).new(@ir_channels) do |channel_idx|
+          Array(Tuple(Slice(Float64), Slice(Float64))).new(@num_partitions) do |part|
+            re = Slice(Float64).new(FFT_SIZE, 0.0)
+            im = Slice(Float64).new(FFT_SIZE, 0.0)
+            base = part * BLOCK_SIZE
+            BLOCK_SIZE.times do |i|
+              idx = base + i
+              break if idx >= buffer.length
+
+              re[i] = buffer.sample_at(channel_idx, idx).to_f64 * gain
+            end
+            DSP.fft!(re, im, inverse: false)
+            {re, im}
+          end
+        end
+
+        @fdl = Array(Array(Tuple(Slice(Float64), Slice(Float64)))).new(in_ch) do
+          Array(Tuple(Slice(Float64), Slice(Float64))).new(@num_partitions) do
+            {Slice(Float64).new(FFT_SIZE, 0.0), Slice(Float64).new(FFT_SIZE, 0.0)}
+          end
+        end
+        @fdl_cursor = 0
+        @overlap.clear
+      end
+
+      private def ensure_overlap(out_ch : Int32) : Nil
+        return if @overlap.size == out_ch
+
+        @overlap = Array(Slice(Float32)).new(out_ch) { Slice(Float32).new(BLOCK_SIZE, 0.0_f32) }
+      end
+
+      private def compute_input_spectra(
+        inputs : Array(AudioBus),
+        in_ch : Int32,
+      ) : Array(Tuple(Slice(Float64), Slice(Float64)))
+        Array(Tuple(Slice(Float64), Slice(Float64))).new(in_ch) do |channel_idx|
+          re = Slice(Float64).new(FFT_SIZE, 0.0)
+          im = Slice(Float64).new(FFT_SIZE, 0.0)
+          inputs.size.times { |i| re[i] = inputs[i].channel(channel_idx).to_f64 }
+          DSP.fft!(re, im, inverse: false)
+          {re, im}
+        end
+      end
+
+      private def push_fdl(in_spectra : Array(Tuple(Slice(Float64), Slice(Float64)))) : Nil
+        @fdl_cursor = (@fdl_cursor + @num_partitions - 1) % @num_partitions
+        in_spectra.each_with_index do |spec, channel_idx|
+          @fdl[channel_idx][@fdl_cursor] = spec
+        end
+      end
+
+      private def convolve_output_channel(out_ch : Int32, in_ch : Int32, frames : Int32) : Slice(Float32)
+        acc_re = Slice(Float64).new(FFT_SIZE, 0.0)
+        acc_im = Slice(Float64).new(FFT_SIZE, 0.0)
+
+        if @ir_channels == 4
+          # W3C WebAudio §1.19.1 true stereo:
+          # ch0 = L->L, ch1 = R->R, ch2 = L->R, ch3 = R->L
+          in_l = 0
+          in_r = in_ch > 1 ? 1 : 0
+          if out_ch == 0
+            accumulate_channel!(acc_re, acc_im, in_l, 0)
+            accumulate_channel!(acc_re, acc_im, in_r, 3)
+          else
+            accumulate_channel!(acc_re, acc_im, in_r, 1)
+            accumulate_channel!(acc_re, acc_im, in_l, 2)
+          end
+        else
+          src_ch = out_ch < in_ch ? out_ch : 0
+          ir_ch = out_ch < @ir_channels ? out_ch : 0
+          accumulate_channel!(acc_re, acc_im, src_ch, ir_ch)
+        end
+
+        DSP.fft!(acc_re, acc_im, inverse: true)
+        ov = @overlap[out_ch]
+        out = Slice(Float32).new(frames) { |i| (acc_re[i] + ov[i].to_f64).to_f32 }
+        BLOCK_SIZE.times { |i| ov[i] = acc_re[BLOCK_SIZE + i].to_f32 }
+        out
+      end
+
+      private def accumulate_channel!(
+        acc_re : Slice(Float64),
+        acc_im : Slice(Float64),
+        in_ch : Int32,
+        ir_ch : Int32,
+      ) : Nil
+        @num_partitions.times do |part|
+          slot = (@fdl_cursor + part) % @num_partitions
+          x_re, x_im = @fdl[in_ch][slot]
+          h_re, h_im = @ir_spectra[ir_ch][part]
+          FFT_SIZE.times do |k|
+            acc_re[k] += x_re[k] * h_re[k] - x_im[k] * h_im[k]
+            acc_im[k] += x_re[k] * h_im[k] + x_im[k] * h_re[k]
+          end
+        end
+      end
+    end
+
+    # Direct time-domain convolution supporting 1, 2, and 4-channel (W3C §1.19.1 true stereo) IRs.
     def process_convolver(
       input : AudioBus,
       buffer : AudioBuffer,
@@ -562,8 +857,9 @@ module MelodyBay
         if impulse_channels == 4
           in_l = sample.channel(0)
           in_r = sample.channel(1)
-          result[0] += (in_l * buffer.sample_at(0, idx) + in_r * buffer.sample_at(2, idx)) * gain
-          result[1] += (in_l * buffer.sample_at(1, idx) + in_r * buffer.sample_at(3, idx)) * gain
+          # W3C §1.19.1: ch0 = L->L, ch1 = R->R, ch2 = L->R, ch3 = R->L
+          result[0] += (in_l * buffer.sample_at(0, idx) + in_r * buffer.sample_at(3, idx)) * gain
+          result[1] += (in_r * buffer.sample_at(1, idx) + in_l * buffer.sample_at(2, idx)) * gain
         else
           out_channels.times do |channel_idx|
             ir_ch = channel_idx < impulse_channels ? channel_idx : 0
@@ -575,7 +871,7 @@ module MelodyBay
       AudioBus.from_channels(result)
     end
 
-    # Dynamics compressor with soft knee, attack/release envelope, and 6ms lookahead.
+    # Dynamics compressor with soft knee, attack/release envelope, and true 6ms lookahead.
     struct CompressorParams
       getter threshold_db : Float32
       getter knee_db : Float32
@@ -597,10 +893,10 @@ module MelodyBay
 
     class CompressorState
       property gain_reduction_db : Float32 = 0.0_f32
-      getter pre_delay : Deque(Tuple(AudioBus, Float32))
+      getter pre_delay : Deque(AudioBus)
 
       def initialize
-        @pre_delay = Deque(Tuple(AudioBus, Float32)).new
+        @pre_delay = Deque(AudioBus).new
       end
 
       def process(input : AudioBus, params : CompressorParams) : Tuple(AudioBus, Float32)
@@ -626,14 +922,14 @@ module MelodyBay
           return input.scaled(gain)
         end
 
-        @pre_delay.push({input, gain})
+        @pre_delay.push(input)
         if @pre_delay.size <= lookahead
-          ch = @pre_delay.first?.try(&.[0].channel_count) || 1
+          ch = @pre_delay.first?.try(&.channel_count) || 1
           return AudioBus.silent(ch)
         end
 
-        delayed_bus, delayed_gain = @pre_delay.shift
-        delayed_bus.scaled(delayed_gain)
+        # True lookahead: apply current sidechain gain to delayed signal
+        @pre_delay.shift.scaled(gain)
       end
     end
 
@@ -731,31 +1027,172 @@ module MelodyBay
       up = listener_up.normalize? || Vec3.new(0.0_f32, 1.0_f32, 0.0_f32)
       right = forward.cross(up).normalize? || Vec3.new(1.0_f32, 0.0_f32, 0.0_f32)
       ortho_up = right.cross(forward).normalize? || up
-      Vec3.new(vector.dot(right), vector.dot(ortho_up), vector.dot(forward))
+      # Right-handed WebAudio listener coordinates: +X right, +Y up, -Z forward
+      Vec3.new(vector.dot(right), vector.dot(ortho_up), -vector.dot(forward))
     end
 
-    def pan_position(input : AudioBus, params : PannerSpatialParams) : AudioBus
+    def panner_distance_gain(params : PannerSpatialParams) : Float32
       distance = params.position.length
       ref_dist = Math.max(params.ref_distance, Float32::MIN_POSITIVE)
       max_dist = Math.max(params.max_distance, ref_dist)
-      clamped_dist = Math.max(distance, ref_dist)
 
-      attenuation = case params.distance_model
-                    when .linear?
-                      span = Math.max(max_dist - ref_dist, Float32::MIN_POSITIVE)
-                      (1.0_f32 - params.rolloff_factor * (clamped_dist - ref_dist) / span).clamp(0.0_f32, 1.0_f32)
-                    when .inverse?
-                      ref_dist / (ref_dist + params.rolloff_factor * (clamped_dist - ref_dist))
-                    when .exponential?
-                      (clamped_dist / ref_dist) ** (-params.rolloff_factor)
-                    else
-                      1.0_f32
-                    end
+      case params.distance_model
+      when .linear?
+        clamped = distance.clamp(ref_dist, max_dist)
+        rolloff = params.rolloff_factor.clamp(0.0_f32, 1.0_f32)
+        span = Math.max(max_dist - ref_dist, Float32::MIN_POSITIVE)
+        (1.0_f32 - rolloff * (clamped - ref_dist) / span).clamp(0.0_f32, 1.0_f32)
+      when .inverse?
+        clamped = Math.max(distance, ref_dist)
+        denom = ref_dist + params.rolloff_factor * (clamped - ref_dist)
+        denom > Float32::EPSILON ? (ref_dist / denom) : 0.0_f32
+      when .exponential?
+        clamped = Math.max(distance, ref_dist)
+        (clamped / ref_dist) ** (-params.rolloff_factor)
+      else
+        1.0_f32
+      end
+    end
 
-      cg = cone_gain(params)
-      x = params.position.x
-      pan = x.abs <= Float32::EPSILON ? 0.0_f32 : (x / (1.0_f32 + x.abs.to_f32)).clamp(-1.0_f32, 1.0_f32)
-      stereo_panner_bus(input.scaled(attenuation * cg), pan)
+    # Computes W3C WebAudio §1.28.4 azimuth (radians in [-pi, pi], 0 = front, +pi/2 = right)
+    # and elevation (radians in [-pi/2, pi/2]).
+    def panner_azimuth_elevation(pos : Vec3) : Tuple(Float32, Float32)
+      horiz = Math.hypot(pos.x.to_f64, pos.z.to_f64)
+      if horiz <= Float64::EPSILON
+        elev = pos.y >= 0.0_f32 ? FRAC_PI_2 : -FRAC_PI_2
+        return {0.0_f32, pos.y.abs <= Float32::EPSILON ? 0.0_f32 : elev}
+      end
+
+      # Forward is -Z, Right is +X -> atan2(x, -z) gives 0 in front, +pi/2 right, -pi/2 left
+      azimuth = Math.atan2(pos.x.to_f64, -pos.z.to_f64).to_f32
+      elevation = Math.atan2(pos.y.to_f64, horiz).to_f32
+      {azimuth, elevation}
+    end
+
+    def fold_azimuth_front(azimuth : Float32) : Float32
+      pi = Math::PI.to_f32
+      if azimuth < -FRAC_PI_2
+        -pi - azimuth
+      elsif azimuth > FRAC_PI_2
+        pi - azimuth
+      else
+        azimuth
+      end
+    end
+
+    def pan_position(input : AudioBus, params : PannerSpatialParams) : AudioBus
+      total_gain = panner_distance_gain(params) * cone_gain(params)
+      azimuth, _ = panner_azimuth_elevation(params.position)
+      folded = fold_azimuth_front(azimuth)
+      pan = (folded / FRAC_PI_2).clamp(-1.0_f32, 1.0_f32)
+      stereo_panner_bus(input.scaled(total_gain), pan)
+    end
+
+    # Pure-Crystal physically-modeled spherical-head HRTF panner (Woodworth-Schlosberg
+    # ITD fractional delay + Brown-Duda head-shadowing ILD shelf filter + elevation cue).
+    class HrtfPannerState
+      HEAD_RADIUS    = 0.0875
+      SPEED_OF_SOUND =  343.0
+      MAX_DELAY_BUF  =    128
+
+      @delay_l : Array(Float32) = Array(Float32).new(MAX_DELAY_BUF, 0.0_f32)
+      @delay_r : Array(Float32) = Array(Float32).new(MAX_DELAY_BUF, 0.0_f32)
+      @write_idx : Int32 = 0
+      # First-order pole-zero Brown-Duda filter state per ear
+      @x1_l : Float32 = 0.0_f32
+      @y1_l : Float32 = 0.0_f32
+      @x1_r : Float32 = 0.0_f32
+      @y1_r : Float32 = 0.0_f32
+
+      def process(input : AudioBus, params : PannerSpatialParams, sample_rate : Float64) : AudioBus
+        total_gain = DSP.panner_distance_gain(params) * DSP.cone_gain(params)
+        azimuth, elevation = DSP.panner_azimuth_elevation(params.position)
+        folded = DSP.fold_azimuth_front(azimuth)
+
+        # Mono or stereo source extraction scaled by distance & cone gain
+        in_l, in_r = if input.channel_count == 1
+                       s = input.channel(0) * total_gain
+                       {s, s}
+                     else
+                       f = input.to_frame * total_gain
+                       {f.left, f.right}
+                     end
+
+        # Woodworth-Schlosberg ITD: tau = (a / c) * (|theta| + sin(|theta|))
+        theta = folded.abs.to_f64
+        itd_seconds = (HEAD_RADIUS / SPEED_OF_SOUND) * (theta + Math.sin(theta))
+        itd_samples = (itd_seconds * Math.max(sample_rate, 1.0)).clamp(0.0, (MAX_DELAY_BUF - 2).to_f64)
+
+        delay_samples_l = folded > 0.0_f32 ? itd_samples : 0.0
+        delay_samples_r = folded < 0.0_f32 ? itd_samples : 0.0
+
+        # Subtle front/back & elevation spectral cue
+        rear_factor = Math.cos(azimuth.to_f64) # +1 front, -1 rear
+        elev_boost = 1.0 + 0.08 * Math.sin(elevation.to_f64) + 0.05 * rear_factor
+
+        # Brown-Duda spherical head shadowing filter per ear
+        # Left ear incidence angle is relative to -pi/2; right ear to +pi/2
+        alpha_l = (1.0 + Math.cos(azimuth.to_f64 + Math::PI * 0.5)) * 0.5 # 1 at left ear, 0 at right
+        alpha_r = (1.0 + Math.cos(azimuth.to_f64 - Math::PI * 0.5)) * 0.5 # 1 at right ear, 0 at left
+
+        filt_l = head_shadow_l(in_l, alpha_l, sample_rate) * elev_boost.to_f32
+        filt_r = head_shadow_r(in_r, alpha_r, sample_rate) * elev_boost.to_f32
+
+        @delay_l[@write_idx] = filt_l
+        @delay_r[@write_idx] = filt_r
+
+        out_l = read_delay(@delay_l, delay_samples_l)
+        out_r = read_delay(@delay_r, delay_samples_r)
+        @write_idx = (@write_idx + 1) % MAX_DELAY_BUF
+
+        # Blend slight interaural level difference for full binaural panning
+        pan = (folded / FRAC_PI_2).clamp(-1.0_f32, 1.0_f32)
+        ild_l = Math.cos((pan + 1.0_f32) * FRAC_PI_4) * 1.15_f32
+        ild_r = Math.sin((pan + 1.0_f32) * FRAC_PI_4) * 1.15_f32
+        AudioBus.stereo(out_l * ild_l, out_r * ild_r)
+      end
+
+      private def head_shadow_l(x : Float32, alpha : Float64, sample_rate : Float64) : Float32
+        y = brown_duda_step(x, @x1_l, @y1_l, alpha, sample_rate)
+        @x1_l = x
+        @y1_l = y
+        y
+      end
+
+      private def head_shadow_r(x : Float32, alpha : Float64, sample_rate : Float64) : Float32
+        y = brown_duda_step(x, @x1_r, @y1_r, alpha, sample_rate)
+        @x1_r = x
+        @y1_r = y
+        y
+      end
+
+      private def brown_duda_step(
+        x : Float32,
+        x1 : Float32,
+        y1 : Float32,
+        alpha : Float64,
+        sample_rate : Float64,
+      ) : Float32
+        # Brown & Duda (1998) spherical head model:
+        # alpha_eff in [0.1, 2.0], omega_0 = 2 * c / a
+        alpha_eff = 0.1 + 1.9 * alpha
+        beta = (2.0 * SPEED_OF_SOUND / HEAD_RADIUS) / Math.max(sample_rate, 1.0)
+        denom = 1.0 + beta
+        b0 = (alpha_eff + beta) / denom
+        b1 = (beta - alpha_eff) / denom
+        a1 = (beta - 1.0) / denom
+        ((b0 * x.to_f64 + b1 * x1.to_f64 - a1 * y1.to_f64) * 0.65).to_f32
+      end
+
+      private def read_delay(buf : Array(Float32), delay_samples : Float64) : Float32
+        return buf[@write_idx] if delay_samples <= Float64::EPSILON
+
+        base = delay_samples.floor.to_i
+        frac = (delay_samples - base.to_f64).to_f32
+        idx0 = (@write_idx + MAX_DELAY_BUF - base) % MAX_DELAY_BUF
+        idx1 = (@write_idx + MAX_DELAY_BUF - base - 1) % MAX_DELAY_BUF
+        buf[idx0] + (buf[idx1] - buf[idx0]) * frac
+      end
     end
 
     def cone_gain(params : PannerSpatialParams) : Float32

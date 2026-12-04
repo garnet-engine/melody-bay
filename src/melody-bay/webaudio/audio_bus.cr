@@ -231,7 +231,7 @@ module MelodyBay
       when 1
         AudioBus.mono(0.25_f32 * (channel(0) + channel(1) + channel(2) + channel(3)))
       when 2
-        AudioBus.stereo(channel(0) + 0.5_f32 * channel(2), channel(1) + 0.5_f32 * channel(3))
+        AudioBus.stereo(0.5_f32 * (channel(0) + channel(2)), 0.5_f32 * (channel(1) + channel(3)))
       when 6
         AudioBus.from_channels([channel(0), channel(1), 0.0_f32, 0.0_f32, channel(2), channel(3)])
       else

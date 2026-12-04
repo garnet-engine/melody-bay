@@ -25,6 +25,17 @@ module MelodyBay
       from_channels(sample_rate, length, [samples])
     end
 
+    def self.from_interleaved_pcm(samples : Slice(Float32), sample_rate : Int32, channels : Int32) : self
+      ch = Math.max(channels, 1)
+      frames = samples.size // ch
+      raise GraphError.new(GraphError::Kind::InvalidAudioBuffer) if frames <= 0
+
+      planar = Array(Slice(Float32)).new(ch) do |channel_idx|
+        Slice(Float32).new(frames) { |frame_idx| samples[frame_idx * ch + channel_idx] }
+      end
+      build_unchecked(sample_rate, frames, planar)
+    end
+
     def self.from_stereo(
       sample_rate : Int32,
       left : Indexable(Float32),
@@ -97,8 +108,10 @@ module MelodyBay
       channel : Int32,
       start_in_channel : Int32 = 0,
     ) : Nil
+      raise GraphError.new(GraphError::Kind::InvalidAudioBuffer) if start_in_channel < 0
+
       source = channel_data(channel)
-      return if start_in_channel < 0 || start_in_channel >= source.size
+      return if start_in_channel >= source.size
 
       available = source.size - start_in_channel
       count = Math.min(destination.size, available)
@@ -110,8 +123,10 @@ module MelodyBay
       channel : Int32,
       start_in_channel : Int32 = 0,
     ) : Nil
+      raise GraphError.new(GraphError::Kind::InvalidAudioBuffer) if start_in_channel < 0
+
       destination = channel_data(channel)
-      return if start_in_channel < 0 || start_in_channel >= destination.size
+      return if start_in_channel >= destination.size
 
       available = destination.size - start_in_channel
       count = Math.min(source.size, available)

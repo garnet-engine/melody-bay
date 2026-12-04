@@ -58,27 +58,32 @@ module MelodyBay
     property source_time : Float64? = nil
     property delay_buffer : Array(AudioBus) = [] of AudioBus
     property delay_write_index : Int32 = 0
+    property delay_channels : Int32 = 0
+    property delay_written_indices : Array(Int32) = [] of Int32
     property biquad_state : DSP::BiquadState = DSP::BiquadState.new
     property iir_x_history : Array(AudioBus) = [] of AudioBus
     property iir_y_history : Array(AudioBus) = [] of AudioBus
-    property convolver_history : Array(AudioBus) = [] of AudioBus
-    property waveshaper_prev : AudioBus? = nil
+    property convolver : DSP::PartitionedConvolver = DSP::PartitionedConvolver.new
+    property waveshaper : DSP::WaveShaperState = DSP::WaveShaperState.new
     property compressor_state : DSP::CompressorState = DSP::CompressorState.new
-    property worklet_quantum_start : Float64? = nil
-    property worklet_quantum_outputs : Array(AudioBus) = [] of AudioBus
+    property hrtf_state : DSP::HrtfPannerState = DSP::HrtfPannerState.new
   end
 
-  # Graph-wide runtime state holding per-node states and quantum buffers.
+  # Graph-wide runtime state holding per-node states and previous-quantum outputs.
   class GraphRuntime
     getter node_states : Array(NodeRuntime)
-    property k_rate_quantum_start : Float64? = nil
-    property k_rate_outputs : Array(AudioBus) = [] of AudioBus
-    property render_quantum_start : Float64? = nil
-    property current_quantum_outputs : Array(Array(AudioBus)) = [] of Array(AudioBus)
     property previous_quantum_outputs : Array(Array(AudioBus)) = [] of Array(AudioBus)
+    property rendered_frames : Int64 = 0_i64
 
     def initialize(node_count : Int32)
       @node_states = Array(NodeRuntime).new(node_count) { NodeRuntime.new }
+    end
+
+    # Preserves existing node DSP states when the live graph grows.
+    def resize_for(node_count : Int32) : Nil
+      while @node_states.size < node_count
+        @node_states << NodeRuntime.new
+      end
     end
   end
 
@@ -98,7 +103,7 @@ module MelodyBay
     getter sample_voice : SampleVoiceRuntime = SampleVoiceRuntime.new
   end
 
-  # Topologically compiled, executable WebAudio audio graph.
+  # Topologically compiled, quantum-based executable WebAudio audio graph.
   class CompiledGraph
     getter nodes : Array(AudioNode)
     getter connections : Array(NodeConnection)
@@ -137,9 +142,10 @@ module MelodyBay
         indegree[conn.destination_id] += 1
       end
       context.param_connections.each do |conn|
-        next if conn.destination.node_id == ParamId::LISTENER_NODE_ID
+        target = conn.destination.node_id
+        next if target == ParamId::LISTENER_NODE_ID || context.delay_node?(target)
 
-        indegree[conn.destination.node_id] += 1
+        indegree[target] += 1
       end
 
       order = topological_sort(context, indegree)
@@ -155,7 +161,7 @@ module MelodyBay
       sample_voice = detect_sample_voice(context)
 
       new(
-        context.nodes,
+        context.nodes.dup,
         context.connections.dup,
         inbound,
         context.param_connections.dup,
@@ -165,7 +171,7 @@ module MelodyBay
         sample_voice,
         context.listener,
         context.sample_rate,
-        context.destination.max_channel_count
+        context.destination.channel_count
       )
     end
 
@@ -173,6 +179,8 @@ module MelodyBay
       GraphRuntime.new(@nodes.size)
     end
 
+    # Renders a full render quantum (up to 128 frames) node-by-node in
+    # topological order per W3C WebAudio's block-processing model.
     def render_bus_quantum(
       start_time : Float64,
       global_start : Float64,
@@ -183,17 +191,29 @@ module MelodyBay
       runtime : GraphRuntime,
     ) : Array(AudioBus)
       count = Math.min(frames, RENDER_QUANTUM_SIZE)
-      rendered = Array(AudioBus).new(count)
-      outputs = Array(AudioBus).new(@nodes.size, AudioBus.silent(1))
+      return [] of AudioBus if count <= 0
 
-      count.times do |frame|
-        @nodes.size.times { |i| outputs[i] = AudioBus.silent(1) }
-        t = start_time + frame.to_f64 * sample_dt
-        gt = global_start + frame.to_f64 * sample_dt
-        rendered << render_sample(t, gt, sample_dt, commit_source_state, note, runtime, outputs)
+      runtime.resize_for(@nodes.size)
+      node_outputs = Array(Array(AudioBus)).new(@nodes.size) { [] of AudioBus }
+
+      @order.each do |nid|
+        node = @nodes[nid]
+        inputs = mix_node_inputs_quantum(nid, node, count, node_outputs)
+        node_outputs[nid] = evaluate_node_quantum(
+          node, inputs, start_time, global_start, sample_dt, count,
+          commit_source_state, note, runtime, node_outputs
+        )
       end
 
-      rendered
+      commit_delay_feedback_quantum!(runtime, count, node_outputs)
+      runtime.previous_quantum_outputs = node_outputs
+      runtime.rendered_frames += count
+
+      dest_channels = @nodes[0].as(AudioDestinationNode).channel_count
+      dest_channels = @destination_channels if @destination_channels > 0 && @destination_channels != dest_channels
+      dest_cfg = ChannelConfig.new(dest_channels, ChannelCountMode::Explicit, ChannelInterpretation::Speakers)
+      dest_block = node_outputs[0]
+      Array(AudioBus).new(count) { |frame| dest_block[frame].apply_channel_config(dest_cfg) }
     end
 
     def render_frame_quantum(
@@ -239,122 +259,98 @@ module MelodyBay
       rendered
     end
 
-    private def render_sample(
-      time : Float64,
-      global_time : Float64,
-      sample_dt : Float64,
-      commit_source_state : Bool,
-      note : NoteEvent?,
-      runtime : GraphRuntime,
-      outputs : Array(AudioBus),
-    ) : AudioBus
-      q_start = DSP.k_rate_quantum_start(time, sample_dt)
-      frame_offset = if sample_dt.finite? && sample_dt > 0.0
-                       Math.max(((time - q_start) / sample_dt).round.to_i, 0)
-                     else
-                       0
-                     end
-
-      rotate_quantum_buffers!(runtime, q_start)
-      k_rate_outs = cached_k_rate_outputs(runtime, q_start)
-
-      @order.each do |nid|
-        node = @nodes[nid]
-        input = mix_node_inputs(nid, node, outputs)
-        outputs[nid] = evaluate_node(
-          node, input, time, global_time, q_start, frame_offset, sample_dt,
-          commit_source_state, note, runtime, outputs, k_rate_outs
-        )
-      end
-
-      commit_delay_feedback!(runtime, outputs)
-      record_quantum_outputs!(runtime, q_start, frame_offset, outputs)
-
-      dest_bus = outputs[0]
-      dest_cfg = ChannelConfig.new(@destination_channels, ChannelCountMode::Explicit, ChannelInterpretation::Speakers)
-      dest_bus.apply_channel_config(dest_cfg)
-    end
-
-    private def rotate_quantum_buffers!(runtime : GraphRuntime, q_start : Float64) : Nil
-      prev_start = runtime.render_quantum_start
-      if prev_start.nil? || (prev_start - q_start).abs > Float64::EPSILON
-        runtime.previous_quantum_outputs = runtime.current_quantum_outputs
-        runtime.current_quantum_outputs = [] of Array(AudioBus)
-        runtime.render_quantum_start = q_start
-      end
-    end
-
-    private def cached_k_rate_outputs(runtime : GraphRuntime, q_start : Float64) : Array(AudioBus)?
-      cached = runtime.k_rate_quantum_start
-      return unless cached && (cached - q_start).abs <= Float64::EPSILON
-
-      runtime.k_rate_outputs
-    end
-
-    private def record_quantum_outputs!(
-      runtime : GraphRuntime,
-      q_start : Float64,
-      frame_offset : Int32,
-      outputs : Array(AudioBus),
-    ) : Nil
-      if frame_offset == 0
-        runtime.k_rate_quantum_start = q_start
-        runtime.k_rate_outputs = outputs.dup
-      end
-      runtime.current_quantum_outputs << outputs.dup
-    end
-
-    private def mix_node_inputs(
+    # W3C WebAudio §1.10 channel mixing across all connected inputs of `node`.
+    private def mix_node_inputs_quantum(
       nid : Int32,
       node : AudioNode,
-      outputs : Array(AudioBus),
-    ) : AudioBus
+      count : Int32,
+      node_outputs : Array(Array(AudioBus)),
+    ) : Array(AudioBus)
       inbound = @inbound_connections[nid]
-      return AudioBus.silent(1) if inbound.empty?
+      return Array(AudioBus).new(count, AudioBus.silent(1)) if inbound.empty?
 
       is_delay = node.is_a?(DelayNode)
       target_order = @order_index[nid]
-      target_cfg = node.channel_config
-      mixed = AudioBus.silent(1)
-      has_input = false
+      active_conns = inbound.reject { |conn| is_delay && @order_index[conn.source_id] >= target_order }
+      return Array(AudioBus).new(count, AudioBus.silent(1)) if active_conns.empty?
 
-      inbound.each do |conn|
-        # Back-edges into a DelayNode are accumulated into the delay line after downstream nodes run.
-        next if is_delay && @order_index[conn.source_id] >= target_order
+      cfg = node.channel_config
+      Array(AudioBus).new(count) do |frame|
+        mix_connections_at_frame(active_conns, cfg, frame, node_outputs)
+      end
+    end
 
-        src_bus = output_bus(conn.source_id, conn.output, outputs)
-        adapted = src_bus.apply_channel_config(target_cfg)
-        mixed = has_input ? (mixed + adapted) : adapted
-        has_input = true
+    private def mix_connections_at_frame(
+      conns : Array(NodeConnection),
+      cfg : ChannelConfig,
+      frame : Int32,
+      node_outputs : Array(Array(AudioBus)),
+    ) : AudioBus
+      max_in_ch = 1
+      buses = Array(AudioBus).new(conns.size) do |idx|
+        conn = conns[idx]
+        b = output_bus_at(conn.source_id, conn.output, frame, node_outputs)
+        max_in_ch = b.channel_count if b.channel_count > max_in_ch
+        b
       end
 
+      computed_ch = computed_channel_count(cfg, max_in_ch)
+      mixed = buses[0].mix_to_channels(computed_ch, cfg.channel_interpretation)
+      (1...buses.size).each do |i|
+        mixed = mixed + buses[i].mix_to_channels(computed_ch, cfg.channel_interpretation)
+      end
       mixed
     end
 
-    private def commit_delay_feedback!(runtime : GraphRuntime, outputs : Array(AudioBus)) : Nil
+    private def computed_channel_count(cfg : ChannelConfig, max_in_ch : Int32) : Int32
+      case cfg.channel_count_mode
+      when .explicit?
+        Math.max(cfg.channel_count, 1)
+      when .clamped_max?
+        Math.max(Math.min(max_in_ch, Math.max(cfg.channel_count, 1)), 1)
+      else
+        Math.max(max_in_ch, 1)
+      end
+    end
+
+    private def commit_delay_feedback_quantum!(
+      runtime : GraphRuntime,
+      count : Int32,
+      node_outputs : Array(Array(AudioBus)),
+    ) : Nil
       @nodes.each_with_index do |node, nid|
         next unless node.is_a?(DelayNode) && @delay_cycle_nodes[nid]
 
         state = runtime.node_states[nid]
         buf = state.delay_buffer
-        next if buf.empty?
+        next if buf.empty? || state.delay_written_indices.size < count
 
-        written_idx = (state.delay_write_index + buf.size - 1) % buf.size
         target_order = @order_index[nid]
-        target_cfg = node.channel_config
+        fb_conns = @inbound_connections[nid].select { |conn| @order_index[conn.source_id] >= target_order }
+        next if fb_conns.empty?
 
-        @inbound_connections[nid].each do |conn|
-          next unless @order_index[conn.source_id] >= target_order
-
-          fb_bus = output_bus(conn.source_id, conn.output, outputs).apply_channel_config(target_cfg)
-          buf[written_idx] = buf[written_idx] + fb_bus
+        cfg = node.channel_config
+        count.times do |frame|
+          slot = state.delay_written_indices[frame]
+          fb_bus = mix_connections_at_frame(fb_conns, cfg, frame, node_outputs)
+          buf[slot] = buf[slot] + fb_bus
         end
       end
     end
 
-    private def output_bus(source_id : Int32, output_idx : Int32, outputs : Array(AudioBus)) : AudioBus
-      src = @nodes[source_id]
-      bus = outputs[source_id]
+    private def output_bus_at(
+      source_id : Int32,
+      output_idx : Int32,
+      frame : Int32,
+      node_outputs : Array(Array(AudioBus)),
+    ) : AudioBus
+      block = node_outputs[source_id]
+      return AudioBus.silent(1) if frame >= block.size
+
+      extract_output_port(@nodes[source_id], output_idx, block[frame])
+    end
+
+    private def extract_output_port(src : AudioNode, output_idx : Int32, bus : AudioBus) : AudioBus
       case src
       when ChannelSplitterNode
         output_idx < src.output_count ? AudioBus.mono(bus.channel_or_zero(output_idx)) : AudioBus.silent(1)
@@ -379,206 +375,600 @@ module MelodyBay
       end
     end
 
-    private def evaluate_node(
+    private def evaluate_node_quantum(
       node : AudioNode,
-      input : AudioBus,
-      time : Float64,
-      global_time : Float64,
-      q_start : Float64,
-      frame_offset : Int32,
+      inputs : Array(AudioBus),
+      start_time : Float64,
+      global_start : Float64,
       sample_dt : Float64,
+      count : Int32,
       commit_source_state : Bool,
       note : NoteEvent?,
       runtime : GraphRuntime,
-      outputs : Array(AudioBus),
-      k_rate_outs : Array(AudioBus)?,
-    ) : AudioBus
+      node_outputs : Array(Array(AudioBus)),
+    ) : Array(AudioBus)
       state = runtime.node_states[node.node_id]
-      if src_bus = evaluate_source_node(
-           node, state, time, global_time, sample_dt, commit_source_state, note, outputs, k_rate_outs
+      if src = eval_source_quantum(
+           node, state, start_time, global_start, sample_dt, count,
+           commit_source_state, note, runtime, node_outputs
          )
-        return src_bus
+        return src
       end
-      if fx_bus = evaluate_effect_node(node, state, input, time, global_time, sample_dt, outputs, k_rate_outs)
-        return fx_bus
+      if fx = eval_effect_quantum(
+           node, state, inputs, start_time, global_start, sample_dt, count, runtime, node_outputs
+         )
+        return fx
       end
-      evaluate_routing_node(node, state, input, time, global_time, q_start, frame_offset, sample_dt, outputs, k_rate_outs)
+      eval_routing_quantum(
+        node, state, inputs, start_time, global_start, sample_dt, count, runtime, node_outputs
+      )
     end
 
-    private def evaluate_source_node(
+    private def eval_source_quantum(
       node : AudioNode,
       state : NodeRuntime,
-      time : Float64,
-      global_time : Float64,
+      start_time : Float64,
+      global_start : Float64,
       sample_dt : Float64,
+      count : Int32,
       commit_source_state : Bool,
       note : NoteEvent?,
-      outputs : Array(AudioBus),
-      k_rate_outs : Array(AudioBus)?,
-    ) : AudioBus?
+      runtime : GraphRuntime,
+      node_outputs : Array(Array(AudioBus)),
+    ) : Array(AudioBus)?
       case node
       when ConstantSourceNode
-        eval_constant(node, time, global_time, sample_dt, commit_source_state, note, outputs, k_rate_outs)
+        eval_constant_quantum(node, start_time, global_start, sample_dt, count, commit_source_state, note, runtime, node_outputs)
       when OscillatorNode
-        eval_oscillator(node, state, time, global_time, sample_dt, commit_source_state, note, outputs, k_rate_outs)
+        eval_oscillator_quantum(node, state, start_time, global_start, sample_dt, count, commit_source_state, note, runtime, node_outputs)
       when AudioBufferSourceNode
-        eval_buffer_source(node, state, time, global_time, sample_dt, commit_source_state, note, outputs, k_rate_outs)
+        eval_buffer_source_quantum(node, state, start_time, global_start, sample_dt, count, commit_source_state, note, runtime, node_outputs)
       when SoundDataSourceNode
-        eval_sound_data_source(node, state, time, sample_dt, commit_source_state)
+        eval_sound_data_quantum(node, state, start_time, sample_dt, count, commit_source_state)
+      when StreamAudioSourceNode
+        node.read_quantum(count)
+      when CaptureAudioSourceNode
+        node.read_quantum(count)
       end
     end
 
-    private def evaluate_effect_node(
+    private def eval_effect_quantum(
       node : AudioNode,
       state : NodeRuntime,
-      input : AudioBus,
-      time : Float64,
-      global_time : Float64,
+      inputs : Array(AudioBus),
+      start_time : Float64,
+      global_start : Float64,
       sample_dt : Float64,
-      outputs : Array(AudioBus),
-      k_rate_outs : Array(AudioBus)?,
-    ) : AudioBus?
+      count : Int32,
+      runtime : GraphRuntime,
+      node_outputs : Array(Array(AudioBus)),
+    ) : Array(AudioBus)?
       case node
       when GainNode
-        input.scaled(eval_param(node.gain, time, global_time, sample_dt, outputs, k_rate_outs))
+        Array(AudioBus).new(count) do |frame|
+          g = eval_param_frame(node.gain, frame, start_time, global_start, sample_dt, runtime, node_outputs)
+          inputs[frame].scaled(g)
+        end
       when StereoPannerNode
-        pan = eval_param(node.pan, time, global_time, sample_dt, outputs, k_rate_outs).clamp(-1.0_f32, 1.0_f32)
-        DSP.stereo_panner_bus(input, pan)
+        Array(AudioBus).new(count) do |frame|
+          pan = eval_param_frame(node.pan, frame, start_time, global_start, sample_dt, runtime, node_outputs).clamp(-1.0_f32, 1.0_f32)
+          DSP.stereo_panner_bus(inputs[frame], pan)
+        end
       when BiquadFilterNode
-        eval_biquad(node, state, input, time, global_time, sample_dt, outputs, k_rate_outs)
+        eval_biquad_quantum(node, state, inputs, start_time, global_start, sample_dt, count, runtime, node_outputs)
       when IIRFilterNode
-        DSP.process_iir(input, node.feedforward, node.feedback, state.iir_x_history, state.iir_y_history)
+        Array(AudioBus).new(count) do |frame|
+          DSP.process_iir(inputs[frame], node.feedforward, node.feedback, state.iir_x_history, state.iir_y_history)
+        end
       when DelayNode
-        eval_delay(node, state, input, time, global_time, sample_dt, outputs, k_rate_outs)
+        eval_delay_quantum(node, state, inputs, start_time, global_start, sample_dt, count, runtime, node_outputs)
       when WaveShaperNode
-        eval_waveshaper(node, state, input)
+        eval_waveshaper_quantum(node, state, inputs, count)
       when DynamicsCompressorNode
-        eval_compressor(node, state, input, time, global_time, sample_dt, outputs, k_rate_outs)
+        eval_compressor_quantum(node, state, inputs, start_time, global_start, sample_dt, count, runtime, node_outputs)
       when ConvolverNode
-        eval_convolver(node, state, input)
+        eval_convolver_quantum(node, state, inputs, count)
       end
     end
 
-    private def evaluate_routing_node(
+    private def eval_routing_quantum(
       node : AudioNode,
       state : NodeRuntime,
-      input : AudioBus,
-      time : Float64,
-      global_time : Float64,
-      q_start : Float64,
-      frame_offset : Int32,
+      inputs : Array(AudioBus),
+      start_time : Float64,
+      global_start : Float64,
       sample_dt : Float64,
-      outputs : Array(AudioBus),
-      k_rate_outs : Array(AudioBus)?,
-    ) : AudioBus
+      count : Int32,
+      runtime : GraphRuntime,
+      node_outputs : Array(Array(AudioBus)),
+    ) : Array(AudioBus)
       case node
       when AudioDestinationNode
-        input
+        inputs
+      when StreamAudioDestinationNode
+        node.push_quantum(inputs)
+        inputs
       when AnalyserNode
-        node.state.push_bus(input)
-        input
+        inputs.each { |bus| node.state.push_bus(bus) }
+        inputs
       when PannerNode
-        eval_panner(node, input, time, global_time, sample_dt, outputs, k_rate_outs)
+        eval_panner_quantum(node, state, inputs, start_time, global_start, sample_dt, count, runtime, node_outputs)
       when ChannelSplitterNode
-        node.output_count > 0 ? input : AudioBus.silent(1)
+        node.output_count > 0 ? inputs : Array(AudioBus).new(count, AudioBus.silent(1))
       when ChannelMergerNode
-        eval_channel_merger(node, outputs)
+        eval_channel_merger_quantum(node, count, node_outputs)
       when AudioWorkletNode
-        eval_worklet(node, state, input, time, global_time, q_start, frame_offset, sample_dt, outputs, k_rate_outs)
+        eval_worklet_quantum(node, inputs, start_time, global_start, sample_dt, count, runtime, node_outputs)
       else
-        input
+        inputs
       end
     end
 
-    private def eval_constant(
+    private def eval_constant_quantum(
       node : ConstantSourceNode,
-      time : Float64,
-      global_time : Float64,
+      start_time : Float64,
+      global_start : Float64,
       sample_dt : Float64,
+      count : Int32,
       commit_source_state : Bool,
       note : NoteEvent?,
-      outputs : Array(AudioBus),
-      k_rate_outs : Array(AudioBus)?,
-    ) : AudioBus
+      runtime : GraphRuntime,
+      node_outputs : Array(Array(AudioBus)),
+    ) : Array(AudioBus)
       scheduled = node.start_scheduled? || !note.nil?
       start_t = node.start_scheduled? ? node.start_time : 0.0
-      return AudioBus.silent(1) if node.ended? || !scheduled
 
-      if source_ended?(time, node.stop_time)
-        node.ended = true if commit_source_state
-        return AudioBus.silent(1)
+      Array(AudioBus).new(count) do |frame|
+        next AudioBus.silent(1) if node.ended? || !scheduled
+
+        t = start_time + frame.to_f64 * sample_dt
+        if source_ended?(t, node.stop_time)
+          node.ended = true if commit_source_state
+          next AudioBus.silent(1)
+        end
+        next AudioBus.silent(1) unless source_active?(t, start_t, node.stop_time)
+
+        AudioBus.mono(eval_param_frame(node.offset, frame, start_time, global_start, sample_dt, runtime, node_outputs))
       end
-      return AudioBus.silent(1) unless source_active?(time, start_t, node.stop_time)
-
-      AudioBus.mono(eval_param(node.offset, time, global_time, sample_dt, outputs, k_rate_outs))
     end
 
-    private def eval_oscillator(
+    private def eval_oscillator_quantum(
       node : OscillatorNode,
       state : NodeRuntime,
-      time : Float64,
-      global_time : Float64,
+      start_time : Float64,
+      global_start : Float64,
       sample_dt : Float64,
+      count : Int32,
       commit_source_state : Bool,
       note : NoteEvent?,
-      outputs : Array(AudioBus),
-      k_rate_outs : Array(AudioBus)?,
-    ) : AudioBus
+      runtime : GraphRuntime,
+      node_outputs : Array(Array(AudioBus)),
+    ) : Array(AudioBus)
       scheduled = node.start_scheduled? || !note.nil?
       start_t = node.start_scheduled? ? node.start_time : 0.0
-      return AudioBus.silent(1) if node.ended? || !scheduled
+      sr = sample_dt > 0.0 ? (1.0 / sample_dt) : @sample_rate.to_f64
 
-      if source_ended?(time, node.stop_time)
-        node.ended = true if commit_source_state
-        return AudioBus.silent(1)
-      end
-      return AudioBus.silent(1) unless source_active?(time, start_t, node.stop_time)
+      Array(AudioBus).new(count) do |frame|
+        next AudioBus.silent(1) if node.ended? || !scheduled
 
-      freq = eval_param(node.frequency, time, global_time, sample_dt, outputs, k_rate_outs)
-      if n = note
-        freq *= n.pitch_ratio unless source_drives_param?(node.node_id)
-      end
-      detune = eval_param(node.detune, time, global_time, sample_dt, outputs, k_rate_outs)
-      freq *= 2.0_f32 ** (detune / 1200.0_f32)
+        t = start_time + frame.to_f64 * sample_dt
+        if source_ended?(t, node.stop_time)
+          node.ended = true if commit_source_state
+          next AudioBus.silent(1)
+        end
+        next AudioBus.silent(1) unless source_active?(t, start_t, node.stop_time)
 
-      sample = node.waveform.sample_phase(state.phase.to_f32)
-      if freq.finite?
-        next_phase = state.phase + Math.max(freq, 0.0_f32).to_f64 * sample_dt
-        state.phase = next_phase - next_phase.floor
+        freq = eval_param_frame(node.frequency, frame, start_time, global_start, sample_dt, runtime, node_outputs)
+        if n = note
+          freq *= n.pitch_ratio unless source_drives_param?(node.node_id)
+        end
+        detune = eval_param_frame(node.detune, frame, start_time, global_start, sample_dt, runtime, node_outputs)
+        freq *= 2.0_f32 ** (detune / 1200.0_f32)
+
+        sample = node.waveform.sample_band_limited(state.phase.to_f32, freq, sr)
+        if freq.finite?
+          # Supports negative frequencies per W3C §1.27 (reversing phase)
+          next_phase = state.phase + freq.to_f64 * sample_dt
+          state.phase = next_phase - next_phase.floor
+        end
+        AudioBus.mono(sample)
       end
-      AudioBus.mono(sample)
     end
 
-    private def eval_buffer_source(
+    private def eval_buffer_source_quantum(
       node : AudioBufferSourceNode,
       state : NodeRuntime,
-      time : Float64,
-      global_time : Float64,
+      start_time : Float64,
+      global_start : Float64,
       sample_dt : Float64,
+      count : Int32,
       commit_source_state : Bool,
       note : NoteEvent?,
-      outputs : Array(AudioBus),
-      k_rate_outs : Array(AudioBus)?,
-    ) : AudioBus
+      runtime : GraphRuntime,
+      node_outputs : Array(Array(AudioBus)),
+    ) : Array(AudioBus)
       buffer = node.render_buffer
-      return AudioBus.silent(1) unless buffer
-      return AudioBus.silent(1) unless buffer_source_active?(node, time, commit_source_state, note)
-
-      rate = effective_buffer_rate(node, time, global_time, sample_dt, note, outputs, k_rate_outs)
-      return AudioBus.silent(buffer.number_of_channels) unless rate.finite?
+      return Array(AudioBus).new(count, AudioBus.silent(1)) unless buffer
 
       start_t = node.start_scheduled? ? node.start_time : 0.0
-      src_time = state.source_time || (node.offset + Math.max(time - start_t, 0.0) * rate.to_f64)
-      state.source_time = src_time
+      Array(AudioBus).new(count) do |frame|
+        t = start_time + frame.to_f64 * sample_dt
+        next AudioBus.silent(buffer.number_of_channels) unless buffer_source_active?(node, t, commit_source_state, note)
 
-      if buffer_source_finished?(node, buffer, src_time)
-        node.ended = true if note.nil? && commit_source_state
-        return AudioBus.silent(buffer.number_of_channels)
+        rate = effective_buffer_rate(node, frame, start_time, global_start, sample_dt, note, runtime, node_outputs)
+        next AudioBus.silent(buffer.number_of_channels) unless rate.finite?
+
+        src_time = state.source_time || (node.offset + Math.max(t - start_t, 0.0) * rate.to_f64)
+        state.source_time = src_time
+
+        if buffer_source_finished?(node, buffer, src_time)
+          node.ended = true if note.nil? && commit_source_state
+          next AudioBus.silent(buffer.number_of_channels)
+        end
+
+        bus = sample_buffer_at(buffer, src_time, node.loop?, node.loop_range, rate, sample_dt)
+        state.source_time = src_time + sample_dt * rate.to_f64
+        bus
+      end
+    end
+
+    private def eval_sound_data_quantum(
+      node : SoundDataSourceNode,
+      state : NodeRuntime,
+      start_time : Float64,
+      sample_dt : Float64,
+      count : Int32,
+      commit_source_state : Bool,
+    ) : Array(AudioBus)
+      Array(AudioBus).new(count) do |frame|
+        next AudioBus.silent(1) if node.ended? || !node.start_scheduled?
+
+        t = start_time + frame.to_f64 * sample_dt
+        if source_ended?(t, node.stop_time)
+          node.ended = true if commit_source_state
+          next AudioBus.silent(1)
+        end
+        next AudioBus.silent(1) unless source_active?(t, node.start_time, node.stop_time)
+
+        src_time = state.source_time || Math.max(t - node.start_time, 0.0)
+        if src_time >= node.buffer.duration
+          node.ended = true if commit_source_state
+          next AudioBus.silent(1)
+        end
+        bus = node.buffer.bus_at(src_time)
+        state.source_time = src_time + sample_dt
+        bus
+      end
+    end
+
+    private def eval_biquad_quantum(
+      node : BiquadFilterNode,
+      state : NodeRuntime,
+      inputs : Array(AudioBus),
+      start_time : Float64,
+      global_start : Float64,
+      sample_dt : Float64,
+      count : Int32,
+      runtime : GraphRuntime,
+      node_outputs : Array(Array(AudioBus)),
+    ) : Array(AudioBus)
+      sr = sample_dt > 0.0 ? (1.0 / sample_dt) : @sample_rate.to_f64
+      Array(AudioBus).new(count) do |frame|
+        freq = eval_param_frame(node.frequency, frame, start_time, global_start, sample_dt, runtime, node_outputs)
+        detune = eval_param_frame(node.detune, frame, start_time, global_start, sample_dt, runtime, node_outputs)
+        q = eval_param_frame(node.q, frame, start_time, global_start, sample_dt, runtime, node_outputs)
+        gain = eval_param_frame(node.gain, frame, start_time, global_start, sample_dt, runtime, node_outputs)
+        eff_freq = freq * (2.0_f32 ** (detune / 1200.0_f32))
+        coeffs = DSP::BiquadCoefficients.compute(node.filter_type, eff_freq, q, gain, sr)
+        state.biquad_state.process(inputs[frame], coeffs)
+      end
+    end
+
+    private def eval_delay_quantum(
+      node : DelayNode,
+      state : NodeRuntime,
+      inputs : Array(AudioBus),
+      start_time : Float64,
+      global_start : Float64,
+      sample_dt : Float64,
+      count : Int32,
+      runtime : GraphRuntime,
+      node_outputs : Array(Array(AudioBus)),
+    ) : Array(AudioBus)
+      in_ch = inputs.first?.try(&.channel_count) || 1
+      # Preallocate once for max_delay_time so modulating delay_time never wipes the buffer!
+      max_samples = (node.max_delay_time / Math.max(sample_dt, 1.0e-9)).ceil.to_i
+      buf_len = Math.max(max_samples, RENDER_QUANTUM_SIZE) + RENDER_QUANTUM_SIZE + 2
+      ensure_delay_buffer!(state, buf_len, in_ch)
+
+      state.delay_written_indices.clear
+      in_cycle = @delay_cycle_nodes[node.node_id]
+
+      Array(AudioBus).new(count) do |frame|
+        delay_s = eval_param_frame(node.delay_time, frame, start_time, global_start, sample_dt, runtime, node_outputs).to_f64
+        delay_s = delay_s.clamp(0.0, node.max_delay_time)
+        delay_samples = Math.max(delay_s / sample_dt, 0.0)
+        delay_samples = Math.max(delay_samples, RENDER_QUANTUM_SIZE.to_f64) if in_cycle
+
+        write_slot = state.delay_write_index
+        state.delay_written_indices << write_slot
+        delayed = DSP.process_delay_sample(state.delay_buffer, write_slot, inputs[frame], delay_samples)
+        state.delay_write_index = (write_slot + 1) % state.delay_buffer.size
+        delayed
+      end
+    end
+
+    private def ensure_delay_buffer!(state : NodeRuntime, buf_len : Int32, channels : Int32) : Nil
+      if state.delay_buffer.empty? || state.delay_buffer.size < buf_len
+        state.delay_buffer = Array(AudioBus).new(buf_len, AudioBus.silent(channels))
+        state.delay_write_index = 0
+        state.delay_channels = channels
+      elsif state.delay_channels != channels
+        state.delay_buffer.map!(&.mix_speaker_layout(channels))
+        state.delay_channels = channels
+      end
+    end
+
+    private def eval_waveshaper_quantum(
+      node : WaveShaperNode,
+      state : NodeRuntime,
+      inputs : Array(AudioBus),
+      count : Int32,
+    ) : Array(AudioBus)
+      if curve = node.curve
+        Array(AudioBus).new(count) { |frame| state.waveshaper.process(inputs[frame], curve, node.oversample) }
+      else
+        inputs.each { |bus| state.waveshaper.record_bypass(bus) }
+        inputs
+      end
+    end
+
+    private def eval_compressor_quantum(
+      node : DynamicsCompressorNode,
+      state : NodeRuntime,
+      inputs : Array(AudioBus),
+      start_time : Float64,
+      global_start : Float64,
+      sample_dt : Float64,
+      count : Int32,
+      runtime : GraphRuntime,
+      node_outputs : Array(Array(AudioBus)),
+    ) : Array(AudioBus)
+      Array(AudioBus).new(count) do |frame|
+        params = DSP::CompressorParams.new(
+          eval_param_frame(node.threshold, frame, start_time, global_start, sample_dt, runtime, node_outputs),
+          eval_param_frame(node.knee, frame, start_time, global_start, sample_dt, runtime, node_outputs),
+          eval_param_frame(node.ratio, frame, start_time, global_start, sample_dt, runtime, node_outputs),
+          eval_param_frame(node.attack, frame, start_time, global_start, sample_dt, runtime, node_outputs),
+          eval_param_frame(node.release, frame, start_time, global_start, sample_dt, runtime, node_outputs),
+          sample_dt
+        )
+        compressed, reduction_db = state.compressor_state.process(inputs[frame], params)
+        node.reduction = reduction_db
+        compressed
+      end
+    end
+
+    private def eval_convolver_quantum(
+      node : ConvolverNode,
+      state : NodeRuntime,
+      inputs : Array(AudioBus),
+      count : Int32,
+    ) : Array(AudioBus)
+      if buf = node.buffer
+        state.convolver.process_block(inputs, buf, node.buffer_normalize?)
+      else
+        Array(AudioBus).new(count, AudioBus.silent(1))
+      end
+    end
+
+    private def eval_panner_quantum(
+      node : PannerNode,
+      state : NodeRuntime,
+      inputs : Array(AudioBus),
+      start_time : Float64,
+      global_start : Float64,
+      sample_dt : Float64,
+      count : Int32,
+      runtime : GraphRuntime,
+      node_outputs : Array(Array(AudioBus)),
+    ) : Array(AudioBus)
+      sr = sample_dt > 0.0 ? (1.0 / sample_dt) : @sample_rate.to_f64
+      Array(AudioBus).new(count) do |frame|
+        spatial = build_panner_spatial_params(node, frame, start_time, global_start, sample_dt, runtime, node_outputs)
+        if node.panning_model.hrtf?
+          state.hrtf_state.process(inputs[frame], spatial, sr)
+        else
+          DSP.pan_position(inputs[frame], spatial)
+        end
+      end
+    end
+
+    private def build_panner_spatial_params(
+      node : PannerNode,
+      frame : Int32,
+      start_time : Float64,
+      global_start : Float64,
+      sample_dt : Float64,
+      runtime : GraphRuntime,
+      node_outputs : Array(Array(AudioBus)),
+    ) : DSP::PannerSpatialParams
+      px = eval_param_frame(node.position_x, frame, start_time, global_start, sample_dt, runtime, node_outputs)
+      py = eval_param_frame(node.position_y, frame, start_time, global_start, sample_dt, runtime, node_outputs)
+      pz = eval_param_frame(node.position_z, frame, start_time, global_start, sample_dt, runtime, node_outputs)
+      ox = eval_param_frame(node.orientation_x, frame, start_time, global_start, sample_dt, runtime, node_outputs)
+      oy = eval_param_frame(node.orientation_y, frame, start_time, global_start, sample_dt, runtime, node_outputs)
+      oz = eval_param_frame(node.orientation_z, frame, start_time, global_start, sample_dt, runtime, node_outputs)
+
+      # Evaluate AudioListener params through eval_param_frame so AudioNode->AudioListener modulation works!
+      lx = eval_param_frame(@listener.position_x, frame, start_time, global_start, sample_dt, runtime, node_outputs)
+      ly = eval_param_frame(@listener.position_y, frame, start_time, global_start, sample_dt, runtime, node_outputs)
+      lz = eval_param_frame(@listener.position_z, frame, start_time, global_start, sample_dt, runtime, node_outputs)
+      lfx = eval_param_frame(@listener.forward_x, frame, start_time, global_start, sample_dt, runtime, node_outputs)
+      lfy = eval_param_frame(@listener.forward_y, frame, start_time, global_start, sample_dt, runtime, node_outputs)
+      lfz = eval_param_frame(@listener.forward_z, frame, start_time, global_start, sample_dt, runtime, node_outputs)
+      lux = eval_param_frame(@listener.up_x, frame, start_time, global_start, sample_dt, runtime, node_outputs)
+      luy = eval_param_frame(@listener.up_y, frame, start_time, global_start, sample_dt, runtime, node_outputs)
+      luz = eval_param_frame(@listener.up_z, frame, start_time, global_start, sample_dt, runtime, node_outputs)
+
+      l_fwd = DSP::Vec3.new(lfx, lfy, lfz)
+      l_up = DSP::Vec3.new(lux, luy, luz)
+      rel_pos = DSP.listener_relative_coordinates(DSP::Vec3.new(px - lx, py - ly, pz - lz), l_fwd, l_up)
+      rel_ori = DSP.listener_relative_coordinates(DSP::Vec3.new(ox, oy, oz), l_fwd, l_up)
+
+      DSP::PannerSpatialParams.new(
+        rel_pos, rel_ori, node.distance_model,
+        node.ref_distance, node.max_distance, node.rolloff_factor,
+        node.cone_inner_angle, node.cone_outer_angle, node.cone_outer_gain
+      )
+    end
+
+    private def eval_channel_merger_quantum(
+      node : ChannelMergerNode,
+      count : Int32,
+      node_outputs : Array(Array(AudioBus)),
+    ) : Array(AudioBus)
+      conns = @inbound_connections[node.node_id]
+      Array(AudioBus).new(count) do |frame|
+        merged = Array(Float32).new(node.input_count, 0.0_f32)
+        conns.each do |conn|
+          next if conn.input >= node.input_count
+
+          merged[conn.input] += output_bus_at(conn.source_id, conn.output, frame, node_outputs).downmix_mono
+        end
+        AudioBus.from_channels(merged)
+      end
+    end
+
+    private def eval_worklet_quantum(
+      node : AudioWorkletNode,
+      inputs : Array(AudioBus),
+      start_time : Float64,
+      global_start : Float64,
+      sample_dt : Float64,
+      count : Int32,
+      runtime : GraphRuntime,
+      node_outputs : Array(Array(AudioBus)),
+    ) : Array(AudioBus)
+      in_ch = inputs.first?.try(&.channel_count) || 1
+      out_counts = node.output_channel_count || [Math.max(in_ch, 1)]
+      total_out_ch = Math.max(out_counts.sum, 1)
+
+      unless node.active?
+        return Array(AudioBus).new(count, AudioBus.silent(total_out_ch))
       end
 
-      bus = sample_buffer_at(buffer, src_time, node.loop?, node.loop_range, rate, sample_dt)
-      state.source_time = src_time + sample_dt * rate.to_f64
-      bus
+      worklet_inputs = build_worklet_inputs_quantum(node, count, node_outputs)
+      worklet_outputs = out_counts.map do |ch_count|
+        Array(Slice(Float32)).new(Math.max(ch_count, 1)) { Slice(Float32).new(count, 0.0_f32) }
+      end
+      worklet_params = build_worklet_params_quantum(node, start_time, global_start, sample_dt, count, runtime, node_outputs)
+      sr = sample_dt > 0.0 ? (1.0 / sample_dt).round.to_i : @sample_rate
+      scope = WorkletScope.new(runtime.rendered_frames, start_time, sr)
+
+      begin
+        keep_going = node.processor.process(worklet_inputs, worklet_outputs, worklet_params, scope)
+        node.active = false unless keep_going
+      rescue ex : Exception
+        node.handle_processor_error(ex)
+        return Array(AudioBus).new(count, AudioBus.silent(total_out_ch))
+      end
+
+      Array(AudioBus).new(count) do |frame_idx|
+        ch_vals = [] of Float32
+        worklet_outputs.each do |port|
+          port.each { |ch_slice| ch_vals << ch_slice[frame_idx] }
+        end
+        AudioBus.from_channels(ch_vals)
+      end
+    end
+
+    # Builds real per-frame planar slices across the full quantum for each worklet input port.
+    private def build_worklet_inputs_quantum(
+      node : AudioWorkletNode,
+      count : Int32,
+      node_outputs : Array(Array(AudioBus)),
+    ) : Array(Array(Slice(Float32)))
+      Array(Array(Slice(Float32))).new(node.input_count) do |port_idx|
+        conns = @inbound_connections[node.node_id].select { |conn| conn.input == port_idx }
+        if conns.empty?
+          [] of Slice(Float32)
+        else
+          mixed_frames = Array(AudioBus).new(count) do |frame|
+            mix_connections_at_frame(conns, node.channel_config, frame, node_outputs)
+          end
+          ch_count = mixed_frames[0].channel_count
+          Array(Slice(Float32)).new(ch_count) do |channel_idx|
+            Slice(Float32).new(count) { |frame| mixed_frames[frame].channel_or_zero(channel_idx) }
+          end
+        end
+      end
+    end
+
+    private def build_worklet_params_quantum(
+      node : AudioWorkletNode,
+      start_time : Float64,
+      global_start : Float64,
+      sample_dt : Float64,
+      count : Int32,
+      runtime : GraphRuntime,
+      node_outputs : Array(Array(AudioBus)),
+    ) : Hash(String, Slice(Float32))
+      result = {} of String => Slice(Float32)
+      node.parameters.each do |name, param|
+        if param.automation_rate.k_rate?
+          val = eval_param_frame(param, 0, start_time, global_start, sample_dt, runtime, node_outputs)
+          result[name] = Slice(Float32).new(1, val)
+        else
+          result[name] = Slice(Float32).new(count) do |frame_idx|
+            eval_param_frame(param, frame_idx, start_time, global_start, sample_dt, runtime, node_outputs)
+          end
+        end
+      end
+      result
+    end
+
+    private def eval_param_frame(
+      param : AudioParam,
+      frame : Int32,
+      start_time : Float64,
+      global_start : Float64,
+      sample_dt : Float64,
+      runtime : GraphRuntime,
+      node_outputs : Array(Array(AudioBus)),
+    ) : Float32
+      sample_idx = param.automation_rate.k_rate? ? 0 : frame
+      base_t = param.time_domain.global? ? global_start : start_time
+      t = base_t + sample_idx.to_f64 * sample_dt
+
+      mod_sum = 0.0_f32
+      pid = param.id
+      @param_connections.each do |conn|
+        next unless conn.destination == pid
+
+        mod_sum += param_connection_sample(conn, sample_idx, runtime, node_outputs)
+      end
+
+      param.clamp_value(param.value_at(t) + mod_sum)
+    end
+
+    private def param_connection_sample(
+      conn : ParamConnection,
+      frame : Int32,
+      runtime : GraphRuntime,
+      node_outputs : Array(Array(AudioBus)),
+    ) : Float32
+      block = node_outputs[conn.source_id]
+      if frame < block.size
+        return extract_output_port(@nodes[conn.source_id], conn.output, block[frame]).downmix_mono
+      end
+
+      # Back-edge from a downstream node into a DelayNode param reads previous quantum
+      prev = runtime.previous_quantum_outputs[conn.source_id]?
+      if prev && frame < prev.size
+        return extract_output_port(@nodes[conn.source_id], conn.output, prev[frame]).downmix_mono
+      end
+      0.0_f32
     end
 
     private def buffer_source_active?(
@@ -601,15 +991,16 @@ module MelodyBay
 
     private def effective_buffer_rate(
       node : AudioBufferSourceNode,
-      time : Float64,
-      global_time : Float64,
+      frame : Int32,
+      start_time : Float64,
+      global_start : Float64,
       sample_dt : Float64,
       note : NoteEvent?,
-      outputs : Array(AudioBus),
-      k_rate_outs : Array(AudioBus)?,
+      runtime : GraphRuntime,
+      node_outputs : Array(Array(AudioBus)),
     ) : Float32
-      rate = eval_param(node.playback_rate, time, global_time, sample_dt, outputs, k_rate_outs)
-      detune = eval_param(node.detune, time, global_time, sample_dt, outputs, k_rate_outs)
+      rate = eval_param_frame(node.playback_rate, frame, start_time, global_start, sample_dt, runtime, node_outputs)
+      detune = eval_param_frame(node.detune, frame, start_time, global_start, sample_dt, runtime, node_outputs)
       rate *= 2.0_f32 ** (detune / 1200.0_f32)
       if n = note
         rate *= n.pitch_ratio unless source_drives_param?(node.node_id)
@@ -649,312 +1040,6 @@ module MelodyBay
       else
         buffer.bus_at(render_t)
       end
-    end
-
-    private def eval_sound_data_source(
-      node : SoundDataSourceNode,
-      state : NodeRuntime,
-      time : Float64,
-      sample_dt : Float64,
-      commit_source_state : Bool,
-    ) : AudioBus
-      return AudioBus.silent(1) if node.ended? || !node.start_scheduled?
-
-      if source_ended?(time, node.stop_time)
-        node.ended = true if commit_source_state
-        return AudioBus.silent(1)
-      end
-      return AudioBus.silent(1) unless source_active?(time, node.start_time, node.stop_time)
-
-      src_time = state.source_time || Math.max(time - node.start_time, 0.0)
-      if src_time >= node.buffer.duration
-        node.ended = true if commit_source_state
-        return AudioBus.silent(1)
-      end
-      bus = node.buffer.bus_at(src_time)
-      state.source_time = src_time + sample_dt
-      bus
-    end
-
-    private def eval_biquad(
-      node : BiquadFilterNode,
-      state : NodeRuntime,
-      input : AudioBus,
-      time : Float64,
-      global_time : Float64,
-      sample_dt : Float64,
-      outputs : Array(AudioBus),
-      k_rate_outs : Array(AudioBus)?,
-    ) : AudioBus
-      freq = eval_param(node.frequency, time, global_time, sample_dt, outputs, k_rate_outs)
-      detune = eval_param(node.detune, time, global_time, sample_dt, outputs, k_rate_outs)
-      q = eval_param(node.q, time, global_time, sample_dt, outputs, k_rate_outs)
-      gain = eval_param(node.gain, time, global_time, sample_dt, outputs, k_rate_outs)
-      eff_freq = Math.max(freq * (2.0_f32 ** (detune / 1200.0_f32)), 1.0_f32)
-      coeffs = DSP::BiquadCoefficients.compute(node.filter_type, eff_freq, q, gain, 1.0 / sample_dt)
-      state.biquad_state.process(input, coeffs)
-    end
-
-    private def eval_delay(
-      node : DelayNode,
-      state : NodeRuntime,
-      input : AudioBus,
-      time : Float64,
-      global_time : Float64,
-      sample_dt : Float64,
-      outputs : Array(AudioBus),
-      k_rate_outs : Array(AudioBus)?,
-    ) : AudioBus
-      delay_s = Math.max(eval_param(node.delay_time, time, global_time, sample_dt, outputs, k_rate_outs).to_f64, 0.0)
-      delay_s = Math.min(delay_s, node.max_delay_time)
-      delay_samples = Math.max(delay_s / sample_dt, 0.0)
-      if @delay_cycle_nodes[node.node_id]
-        delay_samples = Math.max(delay_samples, RENDER_QUANTUM_SIZE.to_f64)
-      end
-
-      buf_len = delay_samples.ceil.to_i + 2
-      if state.delay_buffer.size != buf_len ||
-         (state.delay_buffer.first? && state.delay_buffer[0].channel_count != input.channel_count)
-        state.delay_buffer = Array(AudioBus).new(buf_len, AudioBus.silent(input.channel_count))
-        state.delay_write_index = 0
-      end
-
-      delayed = DSP.process_delay_sample(state.delay_buffer, state.delay_write_index, input, delay_samples)
-      state.delay_write_index = (state.delay_write_index + 1) % state.delay_buffer.size
-      delayed
-    end
-
-    private def eval_waveshaper(node : WaveShaperNode, state : NodeRuntime, input : AudioBus) : AudioBus
-      if curve = node.curve
-        shaped = DSP.process_waveshaper(input, curve, node.oversample, state.waveshaper_prev)
-        state.waveshaper_prev = input
-        shaped
-      else
-        state.waveshaper_prev = input
-        input
-      end
-    end
-
-    private def eval_compressor(
-      node : DynamicsCompressorNode,
-      state : NodeRuntime,
-      input : AudioBus,
-      time : Float64,
-      global_time : Float64,
-      sample_dt : Float64,
-      outputs : Array(AudioBus),
-      k_rate_outs : Array(AudioBus)?,
-    ) : AudioBus
-      params = DSP::CompressorParams.new(
-        eval_param(node.threshold, time, global_time, sample_dt, outputs, k_rate_outs),
-        eval_param(node.knee, time, global_time, sample_dt, outputs, k_rate_outs),
-        eval_param(node.ratio, time, global_time, sample_dt, outputs, k_rate_outs),
-        eval_param(node.attack, time, global_time, sample_dt, outputs, k_rate_outs),
-        eval_param(node.release, time, global_time, sample_dt, outputs, k_rate_outs),
-        sample_dt
-      )
-      compressed, reduction_db = state.compressor_state.process(input, params)
-      node.reduction = reduction_db
-      compressed
-    end
-
-    private def eval_convolver(node : ConvolverNode, state : NodeRuntime, input : AudioBus) : AudioBus
-      if buf = node.buffer
-        DSP.process_convolver(input, buf, node.buffer_normalize?, state.convolver_history)
-      else
-        AudioBus.silent(1)
-      end
-    end
-
-    private def eval_panner(
-      node : PannerNode,
-      input : AudioBus,
-      time : Float64,
-      global_time : Float64,
-      sample_dt : Float64,
-      outputs : Array(AudioBus),
-      k_rate_outs : Array(AudioBus)?,
-    ) : AudioBus
-      px = eval_param(node.position_x, time, global_time, sample_dt, outputs, k_rate_outs)
-      py = eval_param(node.position_y, time, global_time, sample_dt, outputs, k_rate_outs)
-      pz = eval_param(node.position_z, time, global_time, sample_dt, outputs, k_rate_outs)
-      ox = eval_param(node.orientation_x, time, global_time, sample_dt, outputs, k_rate_outs)
-      oy = eval_param(node.orientation_y, time, global_time, sample_dt, outputs, k_rate_outs)
-      oz = eval_param(node.orientation_z, time, global_time, sample_dt, outputs, k_rate_outs)
-
-      l_pos = @listener.position_at(time)
-      l_fwd = @listener.forward_at(time)
-      l_up = @listener.up_at(time)
-
-      rel_pos = DSP.listener_relative_coordinates(
-        DSP::Vec3.new(px - l_pos.x, py - l_pos.y, pz - l_pos.z), l_fwd, l_up
-      )
-      rel_ori = DSP.listener_relative_coordinates(DSP::Vec3.new(ox, oy, oz), l_fwd, l_up)
-
-      DSP.pan_position(
-        input,
-        DSP::PannerSpatialParams.new(
-          rel_pos, rel_ori, node.distance_model,
-          node.ref_distance, node.max_distance, node.rolloff_factor,
-          node.cone_inner_angle, node.cone_outer_angle, node.cone_outer_gain
-        )
-      )
-    end
-
-    private def eval_channel_merger(node : ChannelMergerNode, outputs : Array(AudioBus)) : AudioBus
-      merged = Array(Float32).new(node.input_count, 0.0_f32)
-      @inbound_connections[node.node_id].each do |conn|
-        next if conn.input >= node.input_count
-
-        src_bus = output_bus(conn.source_id, conn.output, outputs)
-        merged[conn.input] += src_bus.downmix_mono
-      end
-      AudioBus.from_channels(merged)
-    end
-
-    private def eval_worklet(
-      node : AudioWorkletNode,
-      state : NodeRuntime,
-      input : AudioBus,
-      time : Float64,
-      global_time : Float64,
-      q_start : Float64,
-      frame_offset : Int32,
-      sample_dt : Float64,
-      outputs : Array(AudioBus),
-      k_rate_outs : Array(AudioBus)?,
-    ) : AudioBus
-      needs_quantum = state.worklet_quantum_start.nil? ||
-                      ((state.worklet_quantum_start || 0.0) - q_start).abs > Float64::EPSILON ||
-                      state.worklet_quantum_outputs.size != RENDER_QUANTUM_SIZE
-
-      if needs_quantum
-        run_worklet_quantum!(node, state, input, time, global_time, q_start, sample_dt, outputs, k_rate_outs)
-      end
-
-      state.worklet_quantum_outputs[frame_offset]? || AudioBus.silent(1)
-    end
-
-    private def run_worklet_quantum!(
-      node : AudioWorkletNode,
-      state : NodeRuntime,
-      input : AudioBus,
-      time : Float64,
-      global_time : Float64,
-      q_start : Float64,
-      sample_dt : Float64,
-      outputs : Array(AudioBus),
-      k_rate_outs : Array(AudioBus)?,
-    ) : Nil
-      out_counts = node.output_channel_count || [Math.max(input.channel_count, 1)]
-      total_out_ch = Math.max(out_counts.sum, 1)
-
-      unless node.active?
-        state.worklet_quantum_start = q_start
-        state.worklet_quantum_outputs = Array(AudioBus).new(RENDER_QUANTUM_SIZE, AudioBus.silent(total_out_ch))
-        return
-      end
-
-      worklet_inputs = build_worklet_inputs(node, outputs)
-      worklet_outputs = out_counts.map do |ch_count|
-        Array(Slice(Float32)).new(Math.max(ch_count, 1)) { Slice(Float32).new(RENDER_QUANTUM_SIZE, 0.0_f32) }
-      end
-      worklet_params = build_worklet_params(node, q_start, global_time - (time - q_start), sample_dt, outputs, k_rate_outs)
-
-      keep_going = node.processor.process(worklet_inputs, worklet_outputs, worklet_params)
-      node.active = false unless keep_going
-
-      state.worklet_quantum_start = q_start
-      state.worklet_quantum_outputs = Array(AudioBus).new(RENDER_QUANTUM_SIZE) do |frame_idx|
-        ch_vals = [] of Float32
-        worklet_outputs.each do |port|
-          port.each { |ch_slice| ch_vals << ch_slice[frame_idx] }
-        end
-        AudioBus.from_channels(ch_vals)
-      end
-    end
-
-    private def build_worklet_inputs(node : AudioWorkletNode, outputs : Array(AudioBus)) : Array(Array(Slice(Float32)))
-      Array(Array(Slice(Float32))).new(node.input_count) do |port_idx|
-        conns = @inbound_connections[node.node_id].select { |conn| conn.input == port_idx }
-        if conns.empty?
-          [] of Slice(Float32)
-        else
-          mixed = AudioBus.silent(1)
-          conns.each_with_index do |conn, idx|
-            src = output_bus(conn.source_id, conn.output, outputs).apply_channel_config(node.channel_config)
-            mixed = idx == 0 ? src : (mixed + src)
-          end
-          Array(Slice(Float32)).new(mixed.channel_count) do |channel_idx|
-            Slice(Float32).new(RENDER_QUANTUM_SIZE, mixed.channel(channel_idx))
-          end
-        end
-      end
-    end
-
-    private def build_worklet_params(
-      node : AudioWorkletNode,
-      q_start : Float64,
-      global_q_start : Float64,
-      sample_dt : Float64,
-      outputs : Array(AudioBus),
-      k_rate_outs : Array(AudioBus)?,
-    ) : Hash(String, Slice(Float32))
-      result = {} of String => Slice(Float32)
-      node.parameters.each do |name, param|
-        if param.automation_rate.k_rate?
-          val = eval_param(param, q_start, global_q_start, sample_dt, outputs, k_rate_outs)
-          result[name] = Slice(Float32).new(1, val)
-        else
-          result[name] = Slice(Float32).new(RENDER_QUANTUM_SIZE) do |frame_idx|
-            t = q_start + frame_idx.to_f64 * sample_dt
-            gt = global_q_start + frame_idx.to_f64 * sample_dt
-            eval_param(param, t, gt, sample_dt, outputs, k_rate_outs)
-          end
-        end
-      end
-      result
-    end
-
-    private def eval_param(
-      param : AudioParam,
-      time : Float64,
-      global_time : Float64,
-      sample_dt : Float64,
-      outputs : Array(AudioBus),
-      k_rate_outs : Array(AudioBus)?,
-    ) : Float32
-      timeline_t = param.time_domain.global? ? global_time : time
-      auto_t = param.automation_rate.k_rate? ? DSP.k_rate_quantum_start(timeline_t, sample_dt) : timeline_t
-
-      mod_sum = 0.0_f32
-      pid = param.id
-      @param_connections.each do |conn|
-        next unless conn.destination == pid
-
-        mod_sum += param_connection_value(conn, param.automation_rate, time, sample_dt, outputs, k_rate_outs)
-      end
-
-      param.clamp_value(param.value_at(auto_t) + mod_sum)
-    end
-
-    private def param_connection_value(
-      conn : ParamConnection,
-      rate : AutomationRate,
-      time : Float64,
-      sample_dt : Float64,
-      outputs : Array(AudioBus),
-      k_rate_outs : Array(AudioBus)?,
-    ) : Float32
-      sample_t = rate.k_rate? ? DSP.k_rate_quantum_start(time, sample_dt) : time
-      if (sample_t - time).abs <= Float64::EPSILON
-        return output_bus(conn.source_id, conn.output, outputs).downmix_mono
-      end
-      if k_outs = k_rate_outs
-        return output_bus(conn.source_id, conn.output, k_outs).downmix_mono
-      end
-
-      output_bus(conn.source_id, conn.output, outputs).downmix_mono
     end
 
     private def render_sample_voice(
@@ -1047,10 +1132,11 @@ module MelodyBay
           queue.push(conn.destination_id) if indegree[conn.destination_id] == 0
         end
         context.param_connections.each do |conn|
-          next if conn.source_id != nid || conn.destination.node_id == ParamId::LISTENER_NODE_ID
+          target = conn.destination.node_id
+          next if conn.source_id != nid || target == ParamId::LISTENER_NODE_ID || context.delay_node?(target)
 
-          indegree[conn.destination.node_id] -= 1
-          queue.push(conn.destination.node_id) if indegree[conn.destination.node_id] == 0
+          indegree[target] -= 1
+          queue.push(target) if indegree[target] == 0
         end
       end
 
