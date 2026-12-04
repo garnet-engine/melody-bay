@@ -151,8 +151,8 @@ describe "MelodyBay WebAudio Graph" do
 
       quad = MelodyBay::AudioBus.from_channels([0.4_f32, 0.2_f32, 0.6_f32, 0.8_f32])
       down_stereo = quad.mix_speaker_layout(2)
-      down_stereo.channel(0).should be_close(0.7_f32, 0.0001_f32)
-      down_stereo.channel(1).should be_close(0.6_f32, 0.0001_f32)
+      down_stereo.channel(0).should be_close(0.5_f32, 0.0001_f32)
+      down_stereo.channel(1).should be_close(0.5_f32, 0.0001_f32)
     end
   end
 
@@ -360,9 +360,8 @@ describe "MelodyBay WebAudio Graph" do
       cone_buf = cone_ctx.start_rendering
       cone_buf.channel_data(0)[0].should be < 0.3_f32
 
-      expect_raises(MelodyBay::GraphError) do
-        cone_panner.panning_model = MelodyBay::PanningModel::Hrtf
-      end
+      cone_panner.panning_model = MelodyBay::PanningModel::Hrtf
+      cone_panner.panning_model.hrtf?.should be_true
     end
 
     it "analyzes sine wave frequency bin with AnalyserNode FFT" do
