@@ -1,0 +1,12 @@
+name: melody-bay
+version: 0.1.0
+description: Pure-Crystal WebAudio synthesis graph, musical sequencer, and MIDI/MOD/XM importer for Garnet
+crystal: ">= 1.19.1"
+license: MIT
+authors:
+  - Stephen Belanger <admin@stephenbelanger.com>
+
+dependencies:
+  garnet-audio:
+    github: garnet-engine/audio
+    branch: main
