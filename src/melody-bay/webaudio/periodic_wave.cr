@@ -118,10 +118,10 @@ module MelodyBay
       return @wavetable if !abs_freq.finite? || abs_freq <= Float64::EPSILON || sample_rate <= 0.0
 
       nyquist = sample_rate * 0.5
-      return nil if abs_freq >= nyquist
+      return if abs_freq >= nyquist
 
       max_allowed = (nyquist / abs_freq).floor.to_i
-      return nil if max_allowed < 1
+      return if max_allowed < 1
 
       # Choose the highest-harmonic mipmap table whose top harmonic is <= max_allowed
       @mipmaps.each do |limit, tbl|

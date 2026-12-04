@@ -1,7 +1,7 @@
 module MelodyBay
   # Value type exchangeable across a `WorkletPort` between the main fiber and an
   # `AudioWorkletProcessor`.
-  alias WorkletMessage = Nil | Bool | Int32 | Int64 | Float32 | Float64 | String | Bytes | Slice(Float32) | Array(Float32) | Hash(String, Float32) | Hash(String, String)
+  alias WorkletMessage = Bool | Int32 | Int64 | Float32 | Float64 | String | Bytes | Slice(Float32) | Array(Float32) | Hash(String, Float32) | Hash(String, String)?
 
   # Bidirectional non-blocking message port (Crystal adaptation of HTML
   # `MessagePort` for `AudioWorkletNode#port` <-> `AudioWorkletProcessor#port`).
