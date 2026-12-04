@@ -1074,29 +1074,39 @@ module MelodyBay
     end
 
     private def self.detect_sample_voice(context : AudioContext) : CompiledSampleVoice?
-      return unless context.param_connections.empty? && context.nodes.size == 5 && context.connections.size == 4
+      return unless sample_voice_shape?(context)
 
       source_id = context.nodes.index(&.is_a?(AudioBufferSourceNode))
       pan_id = context.nodes.index(&.is_a?(StereoPannerNode))
       return unless source_id && pan_id
 
+      gains = find_sample_voice_gains(context, source_id, pan_id)
+      return unless gains
+      CompiledSampleVoice.new(source_id, gains[0], gains[1], pan_id)
+    end
+
+    private def self.sample_voice_shape?(context : AudioContext) : Bool
+      context.param_connections.empty? && context.nodes.size == 5 && context.connections.size == 4
+    end
+
+    private def self.find_sample_voice_gains(context : AudioContext, source_id : Int32, pan_id : Int32) : {Int32, Int32}?
+      conns = context.connections
+      return unless has_edge?(conns, pan_id, 0)
+
       gain_ids = [] of Int32
-      context.nodes.each_with_index { |node, i| gain_ids << i if node.is_a?(GainNode) }
+      context.nodes.each_with_index { |node, idx| gain_ids << idx if node.is_a?(GainNode) }
       return unless gain_ids.size == 2
 
-      conns = context.connections
-      return unless conns.any? { |conn| conn.source_id == pan_id && conn.destination_id == 0 }
-
-      ch_gain_id = gain_ids.find { |gid| conns.any? { |conn| conn.source_id == gid && conn.destination_id == pan_id } }
+      ch_gain_id = gain_ids.find { |gid| has_edge?(conns, gid, pan_id) }
       return unless ch_gain_id
 
-      env_gain_id = gain_ids.find do |gid|
-        gid != ch_gain_id && conns.any? { |conn| conn.source_id == gid && conn.destination_id == ch_gain_id }
-      end
-      return unless env_gain_id
-      return unless conns.any? { |conn| conn.source_id == source_id && conn.destination_id == env_gain_id }
+      env_gain_id = gain_ids.find { |gid| gid != ch_gain_id && has_edge?(conns, gid, ch_gain_id) }
+      return unless env_gain_id && has_edge?(conns, source_id, env_gain_id)
+      {env_gain_id, ch_gain_id}
+    end
 
-      CompiledSampleVoice.new(source_id, env_gain_id, ch_gain_id, pan_id)
+    private def self.has_edge?(conns, src : Int32, dst : Int32) : Bool
+      conns.any? { |conn| conn.source_id == src && conn.destination_id == dst }
     end
   end
 end
