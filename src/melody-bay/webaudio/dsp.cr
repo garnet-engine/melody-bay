@@ -44,63 +44,9 @@ module MelodyBay
       end
     end
 
-    # In-place iterative radix-2 Cooley-Tukey FFT.
+    # In-place iterative radix-2 Cooley-Tukey FFT (shared with `Garnet::Audio::FFT`).
     def fft!(re : Slice(Float64), im : Slice(Float64), inverse : Bool = false) : Nil
-      n = re.size
-      return if n <= 1
-
-      # Bit-reversal permutation
-      j = 0
-      (1...n).each do |i|
-        bit = n >> 1
-        while (j & bit) != 0
-          j ^= bit
-          bit >>= 1
-        end
-        j ^= bit
-        if i < j
-          re[i], re[j] = re[j], re[i]
-          im[i], im[j] = im[j], im[i]
-        end
-      end
-
-      sign = inverse ? 1.0 : -1.0
-      len = 2
-      while len <= n
-        half = len >> 1
-        angle = sign * TAU / len.to_f64
-        wlen_re = Math.cos(angle)
-        wlen_im = Math.sin(angle)
-
-        i = 0
-        while i < n
-          w_re = 1.0
-          w_im = 0.0
-          half.times do |k|
-            u_re = re[i + k]
-            u_im = im[i + k]
-            v_re = re[i + k + half] * w_re - im[i + k + half] * w_im
-            v_im = re[i + k + half] * w_im + im[i + k + half] * w_re
-            re[i + k] = u_re + v_re
-            im[i + k] = u_im + v_im
-            re[i + k + half] = u_re - v_re
-            im[i + k + half] = u_im - v_im
-            next_re = w_re * wlen_re - w_im * wlen_im
-            w_im = w_re * wlen_im + w_im * wlen_re
-            w_re = next_re
-          end
-          i += len
-        end
-        len <<= 1
-      end
-
-      if inverse
-        inv_n = 1.0 / n.to_f64
-        n.times do |idx|
-          re[idx] *= inv_n
-          im[idx] *= inv_n
-        end
-      end
+      Garnet::Audio::FFT.transform!(re, im, inverse: inverse)
     end
 
     struct BiquadCoefficients
